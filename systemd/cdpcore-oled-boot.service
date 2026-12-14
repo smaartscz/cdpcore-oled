@@ -1,0 +1,14 @@
+[Unit]
+Description=CDPcore OLED Boot Splash (SH1106)
+After=local-fs.target
+Before=cdpcore-oled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/cdpcore-oled
+EnvironmentFile=-/opt/cdpcore-oled/.env
+ExecStart=/opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/cdpcore-oled-boot.py
+
+[Install]
+WantedBy=multi-user.target

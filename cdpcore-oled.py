@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""Main OLED daemon for CDPcore SH1106 128x64 I2C display."""
+
+from __future__ import annotations
+
+import math
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+from PIL import ImageDraw, ImageFont
+from luma.core.interface.serial import i2c
+from luma.core.render import canvas
+from luma.oled.device import sh1106
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-Linux development fallback
+    fcntl = None  # type: ignore[assignment]
+
+# Display & timing constants
+WIDTH = 128
+HEIGHT = 64
+Y_OFF = 4
+LOOP_SLEEP_SEC = 0.05  # ~20 Hz
+API_POLL_INTERVAL_SEC = 0.5
+API_TIMEOUT_SEC = 1.2
+DISC_POLL_INTERVAL_SEC = 1.5
+
+# Contrast & burn-in protection
+CONTRAST_NORMAL = 110
+CONTRAST_DIM = 15
+DIM_TIMEOUT_SEC = 30.0
+SLEEP_TIMEOUT_SEC = 300.0
+ORBIT_INTERVAL_SEC = 45.0
+ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
+EMPTY_SAVER_INTERVAL_SEC = 20.0
+
+# Linux CD-ROM ioctl constants (<linux/cdrom.h>)
+CDROM_DRIVE_STATUS = 0x5326
+CDROM_DISC_STATUS = 0x5327
+CDS_TRAY_OPEN = 2
+CDS_DRIVE_NOT_READY = 3
+CDS_DISC_OK = 4
+CDS_AUDIO = 100
+
+# Scrolling text constants
+SCROLL_PAUSE_SEC = 1.5
+SCROLL_SEPARATOR = "   •   "
+TITLE_SCROLL_SPEED = 24.0  # px/s
+ARTIST_SCROLL_SPEED = 18.0  # px/s
+
+FONT_DIR = "/usr/share/fonts/truetype/dejavu"
+
+INACTIVE_STATES = frozenset({
+    "truly_empty",
+    "non_audio",
+    "tray_open",
+    "paused",
+    "stopped",
+    "loaded",
+})
+
+LOADING_STATES = frozenset({"loading", "reading", "scanning", "busy"})
+EMPTY_API_STATES = frozenset({"idle", "no_disc", "empty"})
+ACTIVE_PLAYER_STATES = frozenset({"playing", "paused", "stopped", "loaded"})
+
+
+def load_env_file(env_path: Path) -> None:
+    """Load key=value pairs from .env into os.environ if not already set."""
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def parse_i2c_address(raw: str) -> int:
+    """Parse hex or decimal I2C address string."""
+    raw = raw.strip()
+    return int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+
+
+def load_font(filename: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load DejaVu TrueType font with fallback to default bitmap font."""
+    path = os.path.join(FONT_DIR, filename)
+    try:
+        return ImageFont.truetype(path, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> tuple[int, int]:
+    """Return (width, height) of rendered text."""
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
+def draw_centered_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    y: int,
+    font: ImageFont.ImageFont,
+    x_center: int = WIDTH // 2,
+    fill: str = "white",
+) -> None:
+    """Draw text horizontally centered around x_center at top y."""
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    x = x_center - tw // 2 - bbox[0]
+    draw.text((x, y), text, font=font, fill=fill)
+
+
+def format_mmss(seconds: float | int | None) -> str:
+    """Format seconds as MM:SS."""
+    if seconds is None or seconds < 0:
+        return "00:00"
+    total = int(seconds)
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def check_physical_disc(cd_device: str) -> str:
+    """Query Linux CD-ROM ioctl for tray/disc status.
+
+    Returns one of: 'tray_open', 'not_ready', 'audio', 'non_audio', 'empty', 'unknown'.
+    """
+    if fcntl is None or not os.path.exists(cd_device):
+        return "unknown"
+
+    fd = None
+    try:
+        fd = os.open(cd_device, os.O_RDONLY | os.O_NONBLOCK)
+        drive_status = fcntl.ioctl(fd, CDROM_DRIVE_STATUS, 0)
+        if drive_status == CDS_TRAY_OPEN:
+            return "tray_open"
+        if drive_status == CDS_DRIVE_NOT_READY:
+            return "not_ready"
+        if drive_status == CDS_DISC_OK:
+            disc_status = fcntl.ioctl(fd, CDROM_DISC_STATUS, 0)
+            if disc_status == CDS_AUDIO:
+                return "audio"
+            return "non_audio"
+        return "empty"
+    except OSError:
+        return "unknown"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def draw_spinning_cd(
+    draw: ImageDraw.ImageDraw,
+    cx: int,
+    cy: int,
+    radius: int,
+    angle: float,
+) -> None:
+    """Draw an animated rotating CD silhouette."""
+    draw.ellipse(
+        (cx - radius, cy - radius, cx + radius, cy + radius),
+        outline="white",
+        fill="black",
+    )
+    inner_r = max(3, radius // 4)
+    draw.ellipse(
+        (cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r),
+        outline="white",
+        fill="black",
+    )
+    # Two opposite reflection spokes rotating at `angle`
+    for offset in (0.0, math.pi):
+        a = angle + offset
+        x1 = cx + int(round((inner_r + 2) * math.cos(a)))
+        y1 = cy + int(round((inner_r + 2) * math.sin(a)))
+        x2 = cx + int(round((radius - 2) * math.cos(a)))
+        y2 = cy + int(round((radius - 2) * math.sin(a)))
+        draw.line((x1, y1, x2, y2), fill="white", width=1)
+
+
+def draw_state_icon(draw: ImageDraw.ImageDraw, state: str, x: int, y: int) -> int:
+    """Draw crisp play/pause/stop icon and return its width."""
+    if state == "playing":
+        draw.polygon([(x, y + 1), (x, y + 9), (x + 7, y + 5)], fill="white")
+        return 8
+    if state == "paused":
+        draw.rectangle((x, y + 1, x + 2, y + 9), fill="white")
+        draw.rectangle((x + 5, y + 1, x + 7, y + 9), fill="white")
+        return 8
+    # stopped / loaded
+    draw.rectangle((x, y + 1, x + 7, y + 8), fill="white")
+    return 8
+
+
+def draw_scrolling_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    x: int,
+    y: int,
+    max_width: int,
+    font: ImageFont.ImageFont,
+    elapsed_in_text: float,
+    speed_px_s: float,
+) -> None:
+    """Draw text clipped to max_width, scrolling smoothly if it overflows."""
+    if not text:
+        return
+    tw, _ = text_size(draw, text, font)
+    if tw <= max_width:
+        draw.text((x, y), text, font=font, fill="white")
+        return
+
+    full_loop_text = text + SCROLL_SEPARATOR
+    loop_w, _ = text_size(draw, full_loop_text, font)
+    if elapsed_in_text <= SCROLL_PAUSE_SEC:
+        offset = 0
+    else:
+        scroll_time = elapsed_in_text - SCROLL_PAUSE_SEC
+        offset = int(scroll_time * speed_px_s) % max(1, loop_w)
+
+    draw.text((x - offset, y), full_loop_text, font=font, fill="white")
+    draw.text((x - offset + loop_w, y), text, font=font, fill="white")
+
+
+def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> None:
+    """Play 4-phase CRT TV power-off animation at 25 FPS, then turn display off."""
+    fps = 25
+    frame_dt = 1.0 / fps
+    device.show()
+    device.contrast(140)
+
+    cy = HEIGHT // 2 + Y_OFF // 2
+    cx = WIDTH // 2
+    full_left, full_top, full_right, full_bottom = 8, 9, 120, 55
+    label = "Vypínání"
+
+    def run_phase(duration: float, render_fn: Any) -> None:
+        steps = max(1, int(round(duration * fps)))
+        for i in range(steps + 1):
+            t0 = time.monotonic()
+            p = i / steps
+            render_fn(p)
+            dt = time.monotonic() - t0
+            if frame_dt - dt > 0:
+                time.sleep(frame_dt - dt)
+
+    # Phase 1 (0.45 s): Opening frame + progressive typing
+    def phase1(p: float) -> None:
+        half_w = max(2, int(round((full_right - full_left) / 2 * p)))
+        half_h = max(2, int(round((full_bottom - full_top) / 2 * p)))
+        chars = max(0, int(round(len(label) * p)))
+        with canvas(device) as draw:
+            draw.rounded_rectangle(
+                (cx - half_w, cy - half_h, cx + half_w, cy + half_h),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            if chars > 0 and half_h >= 10:
+                partial = label[:chars]
+                _, th = text_size(draw, label, font_15)
+                draw_centered_text(draw, partial, cy - th // 2 - 2, font_15, cx)
+
+    # Phase 2 (0.75 s): Hold & fade contrast 140 -> 20
+    def phase2(p: float) -> None:
+        device.contrast(int(round(140 - (140 - 20) * p)))
+        with canvas(device) as draw:
+            draw.rounded_rectangle(
+                (full_left, full_top, full_right, full_bottom),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            _, th = text_size(draw, label, font_15)
+            draw_centered_text(draw, label, cy - th // 2 - 2, font_15, cx)
+
+    # Phase 3 (0.35 s): Vertical collapse to thin horizontal line
+    def phase3(p: float) -> None:
+        half_h = max(0, int(round((full_bottom - full_top) / 2 * (1.0 - p))))
+        with canvas(device) as draw:
+            if half_h <= 1:
+                draw.line((full_left, cy, full_right, cy), fill="white", width=1)
+            else:
+                draw.rectangle(
+                    (full_left, cy - half_h, full_right, cy + half_h),
+                    outline="white",
+                    fill="black",
+                )
+
+    # Phase 4 (0.35 s): Horizontal shrink to center dot (64, cy)
+    def phase4(p: float) -> None:
+        half_w = max(0, int(round((full_right - full_left) / 2 * (1.0 - p))))
+        with canvas(device) as draw:
+            if half_w <= 1:
+                draw.point((cx, cy), fill="white")
+            else:
+                draw.line((cx - half_w, cy, cx + half_w, cy), fill="white", width=1)
+
+    run_phase(0.45, phase1)
+    run_phase(0.75, phase2)
+    run_phase(0.35, phase3)
+    run_phase(0.35, phase4)
+
+    device.clear()
+    device.hide()
+
+
+class OledDaemon:
+    """Manages state polling, burn-in protection, and OLED rendering."""
+
+    def __init__(self) -> None:
+        load_env_file(Path(__file__).resolve().parent / ".env")
+
+        i2c_port = int(os.environ.get("OLED_I2C_PORT", "1"))
+        i2c_addr = parse_i2c_address(os.environ.get("OLED_I2C_ADDRESS", "0x3C"))
+        self.api_url = os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status")
+        self.cd_device = os.environ.get("CD_DEVICE", "/dev/sr0")
+
+        parsed = urlparse(self.api_url)
+        self.api_host_port = parsed.netloc or "127.0.0.1:8000"
+
+        serial = i2c(port=i2c_port, address=i2c_addr)
+        self.device = sh1106(serial, width=WIDTH, height=HEIGHT)
+        self.device.contrast(CONTRAST_NORMAL)
+        self.device.show()
+
+        self.font_10 = load_font("DejaVuSans.ttf", 10)
+        self.font_11 = load_font("DejaVuSans.ttf", 11)
+        self.font_11_bold = load_font("DejaVuSans-Bold.ttf", 11)
+        self.font_15 = load_font("DejaVuSans-Bold.ttf", 15)
+        self.font_22 = load_font("DejaVuSans-Bold.ttf", 22)
+
+        self.shutdown_requested = False
+        self.session = requests.Session()
+
+        self.last_api_poll = 0.0
+        self.api_ok = False
+        self.status_data: dict[str, Any] = {}
+
+        self.last_disc_poll = 0.0
+        self.physical_disc = "unknown"
+
+        self.idle_since: float | None = None
+        self.last_idle_signature: tuple[Any, ...] | None = None
+        self.is_dimmed = False
+        self.is_asleep = False
+
+        self.orbit_start = time.monotonic()
+        self.last_scroll_key: tuple[str, str] = ("", "")
+        self.scroll_start = time.monotonic()
+
+        self.empty_saver_pos = (24, 24)
+        self.last_empty_move = 0.0
+
+    def request_shutdown(self, _signum: int, _frame: Any) -> None:
+        self.shutdown_requested = True
+
+    def poll_api(self, now: float) -> None:
+        if now - self.last_api_poll < API_POLL_INTERVAL_SEC:
+            return
+        self.last_api_poll = now
+        try:
+            resp = self.session.get(self.api_url, timeout=API_TIMEOUT_SEC)
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict):
+                self.status_data = data
+                self.api_ok = True
+            else:
+                self.api_ok = False
+        except (requests.RequestException, ValueError):
+            self.api_ok = False
+
+    def poll_physical_disc(self, now: float, state: str, has_error: bool) -> None:
+        if has_error or state not in EMPTY_API_STATES:
+            return
+        if now - self.last_disc_poll < DISC_POLL_INTERVAL_SEC:
+            return
+        self.last_disc_poll = now
+        self.physical_disc = check_physical_disc(self.cd_device)
+
+    def resolve_screen_mode(self) -> str:
+        """Determine active screen mode according to priority rules."""
+        if not self.api_ok:
+            return "connecting"
+
+        error = self.status_data.get("error")
+        error_msg = self.status_data.get("error_message")
+        if error == "powering_off":
+            return "powering_off"
+        if error or error_msg:
+            return "error"
+
+        raw_state = str(self.status_data.get("state") or "idle").lower()
+
+        if raw_state in EMPTY_API_STATES:
+            if self.physical_disc == "non_audio":
+                return "non_audio"
+            if self.physical_disc == "not_ready":
+                return "loading"
+            if self.physical_disc == "tray_open":
+                return "tray_open"
+            return "truly_empty"
+
+        if raw_state in LOADING_STATES:
+            return "loading"
+        if raw_state == "open":
+            return "tray_open"
+        if raw_state in ACTIVE_PLAYER_STATES:
+            return raw_state
+        return "truly_empty"
+
+    def update_idle_management(self, now: float, mode: str) -> None:
+        """Handle 30 s dim and 300 s sleep for inactive states."""
+        if mode not in INACTIVE_STATES:
+            if self.is_asleep:
+                self.device.show()
+                self.is_asleep = False
+            if self.is_dimmed:
+                self.device.contrast(CONTRAST_NORMAL)
+                self.is_dimmed = False
+            self.idle_since = None
+            self.last_idle_signature = None
+            return
+
+        track = self.status_data.get("track") or self.status_data.get("track_number")
+        pos = self.status_data.get("position") or self.status_data.get("elapsed")
+        sig = (mode, track, pos if mode in ("paused", "stopped", "loaded") else None)
+
+        if sig != self.last_idle_signature:
+            self.last_idle_signature = sig
+            self.idle_since = now
+            if self.is_asleep:
+                self.device.show()
+                self.is_asleep = False
+            if self.is_dimmed:
+                self.device.contrast(CONTRAST_NORMAL)
+                self.is_dimmed = False
+            return
+
+        if self.idle_since is None:
+            self.idle_since = now
+            return
+
+        idle_elapsed = now - self.idle_since
+        if idle_elapsed >= SLEEP_TIMEOUT_SEC:
+            if not self.is_asleep:
+                self.device.clear()
+                self.device.hide()
+                self.is_asleep = True
+        elif idle_elapsed >= DIM_TIMEOUT_SEC:
+            if not self.is_dimmed:
+                self.device.contrast(CONTRAST_DIM)
+                self.is_dimmed = True
+
+    def current_orbit(self, now: float, mode: str) -> tuple[int, int]:
+        """Return (ox, oy) pixel orbit offset for active mode."""
+        if mode not in ACTIVE_PLAYER_STATES and mode != "loading":
+            return 0, 0
+        idx = int((now - self.orbit_start) // ORBIT_INTERVAL_SEC) % len(ORBIT_STEPS)
+        return ORBIT_STEPS[idx]
+
+    def render(self, now: float, mode: str) -> None:
+        """Render the current screen to the OLED."""
+        if self.is_asleep:
+            return
+
+        ox, oy = self.current_orbit(now, mode)
+        y0 = Y_OFF + oy
+
+        if mode == "connecting":
+            with canvas(self.device) as draw:
+                draw_centered_text(draw, "Připojování...", Y_OFF + 16, self.font_15)
+                draw_centered_text(draw, self.api_host_port, Y_OFF + 38, self.font_11)
+            return
+
+        if mode == "error":
+            msg = str(self.status_data.get("error_message") or self.status_data.get("error") or "")[:42]
+            line1 = msg[:21].strip()
+            line2 = msg[21:42].strip()
+            with canvas(self.device) as draw:
+                draw.rectangle((0, Y_OFF, WIDTH - 1, Y_OFF + 15), fill="white")
+                draw_centered_text(draw, "! CHYBA MECHANIKY !", Y_OFF + 2, self.font_10, fill="black")
+                if line1:
+                    draw_centered_text(draw, line1, Y_OFF + 22, self.font_10)
+                if line2:
+                    draw_centered_text(draw, line2, Y_OFF + 36, self.font_10)
+            return
+
+        if mode == "non_audio":
+            with canvas(self.device) as draw:
+                draw.rounded_rectangle((6, Y_OFF + 8, WIDTH - 7, Y_OFF + 28), radius=3, outline="white")
+                draw_centered_text(draw, "NEPODPOROVÁNO", Y_OFF + 12, self.font_11_bold)
+                draw_centered_text(draw, "DVD / Datový disk", Y_OFF + 36, self.font_11)
+            return
+
+        if mode == "loading":
+            angle = (now * 9.0) % (2.0 * math.pi)
+            dots = "." * (int(now * 2) % 4)
+            with canvas(self.device) as draw:
+                draw_spinning_cd(draw, 22 + ox, Y_OFF + 28 + oy, 14, angle)
+                draw.text((46 + ox, Y_OFF + 14 + oy), f"Načítám{dots}", font=self.font_11_bold, fill="white")
+                draw.text((46 + ox, Y_OFF + 32 + oy), "Čtení TOC", font=self.font_10, fill="white")
+            return
+
+        if mode == "tray_open":
+            with canvas(self.device) as draw:
+                draw_centered_text(draw, "OTEVŘENÁ", Y_OFF + 12, self.font_15)
+                draw_centered_text(draw, "MECHANIKA", Y_OFF + 32, self.font_15)
+            return
+
+        if mode == "truly_empty":
+            if now - self.last_empty_move >= EMPTY_SAVER_INTERVAL_SEC:
+                self.last_empty_move = now
+                step = int(now // EMPTY_SAVER_INTERVAL_SEC)
+                positions = [(12, 10), (42, 16), (20, 34), (48, 40), (14, 24)]
+                self.empty_saver_pos = positions[step % len(positions)]
+            ex, ey = self.empty_saver_pos
+            with canvas(self.device) as draw:
+                draw.text((ex, Y_OFF + ey), "Žádné CD", font=self.font_15, fill="white")
+            return
+
+        # Active player screen (playing, paused, stopped, loaded)
+        track = self.status_data.get("track") or self.status_data.get("track_number") or 0
+        total = self.status_data.get("tracks_total") or self.status_data.get("total_tracks") or 0
+        title = str(self.status_data.get("title") or self.status_data.get("track_title") or "")
+        artist = str(self.status_data.get("artist") or self.status_data.get("album") or "")
+        position = float(self.status_data.get("position") or self.status_data.get("elapsed") or 0)
+        duration = float(self.status_data.get("duration") or 0)
+        c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
+
+        scroll_key = (title, artist)
+        if scroll_key != self.last_scroll_key:
+            self.last_scroll_key = scroll_key
+            self.scroll_start = now
+        scroll_elapsed = now - self.scroll_start
+
+        track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
+        if mode in ("stopped", "loaded"):
+            right_label = "PŘIPRAVENO"
+        else:
+            right_label = f"{format_mmss(position)}/{format_mmss(duration)}"
+
+        with canvas(self.device) as draw:
+            # Top row (y0)
+            icon_w = draw_state_icon(draw, mode, ox, y0 + 1)
+            draw.text((ox + icon_w + 3, y0), track_label, font=self.font_11_bold, fill="white")
+            rw, _ = text_size(draw, right_label, self.font_10)
+            draw.text((WIDTH - rw - 1 + ox, y0 + 1), right_label, font=self.font_10, fill="white")
+
+            # Second row (y0 + 16): Track title
+            draw_scrolling_text(
+                draw,
+                title,
+                ox,
+                y0 + 16,
+                WIDTH - 2,
+                self.font_11_bold,
+                scroll_elapsed,
+                TITLE_SCROLL_SPEED,
+            )
+
+            # Third row (y0 + 31): C2 warning or artist/album
+            if c2_errors > 0:
+                draw.text(
+                    (ox, y0 + 31),
+                    f"! Chyby C2: {c2_errors}",
+                    font=self.font_10,
+                    fill="white",
+                )
+            else:
+                draw_scrolling_text(
+                    draw,
+                    artist,
+                    ox,
+                    y0 + 31,
+                    WIDTH - 2,
+                    self.font_10,
+                    scroll_elapsed,
+                    ARTIST_SCROLL_SPEED,
+                )
+
+            # Bottom progress bar (y0 + 50)
+            bar_x0 = ox + 1
+            bar_x1 = WIDTH - 2
+            bar_y = y0 + 50
+            draw.line((bar_x0, bar_y - 2, bar_x0, bar_y + 2), fill="white")
+            draw.line((bar_x1, bar_y - 2, bar_x1, bar_y + 2), fill="white")
+            for dx in range(bar_x0 + 2, bar_x1 - 1, 3):
+                draw.point((dx, bar_y), fill="white")
+            if duration > 0:
+                ratio = max(0.0, min(1.0, position / duration))
+                fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * ratio))
+                if fill_x > bar_x0:
+                    draw.rectangle((bar_x0, bar_y - 1, fill_x, bar_y + 1), fill="white")
+
+    def run(self) -> int:
+        signal.signal(signal.SIGTERM, self.request_shutdown)
+        signal.signal(signal.SIGINT, self.request_shutdown)
+
+        while not self.shutdown_requested:
+            now = time.monotonic()
+            self.poll_api(now)
+            raw_state = str(self.status_data.get("state") or "idle").lower()
+            has_error = bool(self.status_data.get("error") or self.status_data.get("error_message"))
+            self.poll_physical_disc(now, raw_state, has_error)
+
+            mode = self.resolve_screen_mode()
+            if mode == "powering_off":
+                break
+
+            self.update_idle_management(now, mode)
+            self.render(now, mode)
+
+            elapsed = time.monotonic() - now
+            sleep_for = LOOP_SLEEP_SEC - elapsed
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+        play_shutdown_animation(self.device, self.font_15)
+        return 0
+
+
+def main() -> int:
+    daemon = OledDaemon()
+    return daemon.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

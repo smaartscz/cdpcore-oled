@@ -1,0 +1,17 @@
+[Unit]
+Description=CDPcore OLED Display Daemon (SH1106)
+After=cdpcore-oled-boot.service network.target
+Wants=cdpcore-oled-boot.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cdpcore-oled
+EnvironmentFile=-/opt/cdpcore-oled/.env
+ExecStart=/opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/cdpcore-oled.py
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
