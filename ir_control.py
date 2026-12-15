@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-Python Linux evdev (/dev/input/event*) IR receiver for Orange Pi / Armbian."""
+"""Standalone Linux evdev (/dev/input/event*) IR receiver service for Orange Pi."""
 
 from __future__ import annotations
 
@@ -7,12 +7,23 @@ import argparse
 import glob
 import json
 import os
-import struct
+import signal
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse, urlunparse
+
+import requests
+
+from runtime_ipc import (
+    atomic_write_json,
+    get_runtime_dir,
+    load_env_file,
+    read_json_safe,
+    send_oled_event,
+)
 
 try:
     import fcntl
@@ -27,9 +38,9 @@ MSC_SCAN = 0x04
 # _IOC(_IOC_READ=2, 'E'=0x45, 0x06, len=256)
 EVIOCGNAME_256 = (2 << 30) | (256 << 16) | (ord("E") << 8) | 0x06
 
-IS_64BIT = struct.calcsize("l") == 8
+IS_64BIT = (8 == __import__("struct").calcsize("l"))
 INPUT_EVENT_FMT = "llHHi" if IS_64BIT else "IIHHi"
-INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+INPUT_EVENT_SIZE = __import__("struct").calcsize(INPUT_EVENT_FMT)
 
 KEY_CODE_NAMES: dict[int, str] = {
     103: "KEY_UP",
@@ -169,10 +180,12 @@ class IrController:
         on_action: Callable[[str], None],
         device_path: str = "",
         keymap: dict[str, str] | None = None,
+        on_raw_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.on_action = on_action
         self.configured_path = device_path.strip()
         self.keymap = keymap or dict(DEFAULT_KEYMAP)
+        self.on_raw_event = on_raw_event
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_action_time: dict[str, float] = {}
@@ -198,13 +211,16 @@ class IrController:
         self._stop_event.set()
 
     def _record_event(self, key_name: str, scancode: str, device_name: str) -> None:
+        ev = {
+            "key_name": key_name,
+            "scancode": scancode,
+            "device": device_name,
+            "timestamp": time.time(),
+        }
         with self._event_lock:
-            self._last_event = {
-                "key_name": key_name,
-                "scancode": scancode,
-                "device": device_name,
-                "timestamp": time.time(),
-            }
+            self._last_event = ev
+        if self.on_raw_event is not None:
+            self.on_raw_event(ev)
 
     def _dispatch_code(self, key_name: str, scancode: str, value: int) -> None:
         if value == 0:
@@ -225,6 +241,8 @@ class IrController:
         self.on_action(action)
 
     def _run_loop(self) -> None:
+        import struct
+
         enable_all_rc_protocols()
         while not self._stop_event.is_set():
             path = find_ir_device(self.configured_path)
@@ -256,8 +274,105 @@ class IrController:
                 self._stop_event.wait(2.0)
 
 
+class IrDaemon:
+    """Standalone IR service forwarding actions to CDPcore API and OLED daemon."""
+
+    def __init__(self, app_dir: Path | None = None) -> None:
+        self.app_dir = app_dir or Path(__file__).resolve().parent
+        self.env_path = self.app_dir / ".env"
+        self.keymap_path = self.app_dir / "ir_keymap.json"
+        self.runtime_dir = get_runtime_dir(self.app_dir)
+        load_env_file(self.env_path)
+
+        api_url = os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status")
+        parsed = urlparse(api_url)
+        self.api_base_url = urlunparse(parsed._replace(path="", query="", fragment=""))
+        self.ipc_port = int(os.environ.get("OLED_IPC_PORT", "8091"))
+        self.ir_enabled = os.environ.get("IR_ENABLED", "1").lower() in ("1", "true", "yes")
+        self.ir_device = os.environ.get("IR_DEVICE", "").strip()
+
+        self.session = requests.Session()
+        self._stop_event = threading.Event()
+        self._keymap_mtime = self._safe_mtime(self.keymap_path)
+        self.controller = IrController(
+            on_action=self.handle_action,
+            device_path=self.ir_device,
+            keymap=load_ir_keymap(self.keymap_path),
+            on_raw_event=self._write_raw_event,
+        )
+
+    @staticmethod
+    def _safe_mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _write_raw_event(self, ev: dict[str, Any]) -> None:
+        try:
+            atomic_write_json(self.runtime_dir / "ir_last.json", ev)
+        except OSError:
+            pass
+
+    def handle_action(self, action: str) -> None:
+        """Send command to CDPcore API and notify OLED daemon immediately."""
+        status = read_json_safe(self.runtime_dir / "status.json")
+        if action == "power":
+            send_oled_event("ir_action", {"action": "power"}, port=self.ipc_port)
+            return
+
+        endpoint = action
+        payload: dict[str, Any] | None = None
+        oled_extra: dict[str, Any] = {"action": action}
+
+        if action == "play_pause":
+            raw_state = str(status.get("state") or "").lower()
+            endpoint = "pause" if raw_state == "playing" else "play"
+        elif action in ("volume_up", "volume_down"):
+            cur = status.get("volume")
+            cur_vol = int(cur) if cur is not None else 50
+            delta = 5 if action == "volume_up" else -5
+            new_vol = max(0, min(100, cur_vol + delta))
+            endpoint = "volume"
+            payload = {"volume": new_vol}
+            oled_extra["volume"] = new_vol
+        elif action == "mute":
+            oled_extra["muted"] = not bool(status.get("muted", False))
+
+        send_oled_event("ir_action", oled_extra, port=self.ipc_port)
+
+        def post_worker() -> None:
+            try:
+                self.session.post(
+                    f"{self.api_base_url}/{endpoint}",
+                    json=payload,
+                    timeout=1.2,
+                )
+            except requests.RequestException:
+                pass
+
+        threading.Thread(target=post_worker, daemon=True).start()
+
+    def run(self) -> int:
+        signal.signal(signal.SIGTERM, lambda *_: self._stop_event.set())
+        signal.signal(signal.SIGINT, lambda *_: self._stop_event.set())
+
+        if self.ir_enabled:
+            self.controller.start()
+
+        while not self._stop_event.is_set():
+            cur_mtime = self._safe_mtime(self.keymap_path)
+            if cur_mtime != self._keymap_mtime:
+                self._keymap_mtime = cur_mtime
+                self.controller.set_keymap(load_ir_keymap(self.keymap_path))
+            self._stop_event.wait(1.0)
+
+        self.controller.stop()
+        return 0
+
+
 def _cli() -> int:
-    parser = argparse.ArgumentParser(description="Test Orange Pi evdev IR receiver")
+    parser = argparse.ArgumentParser(description="CDPcore IR receiver service")
     parser.add_argument("--list", action="store_true", help="List input devices")
     parser.add_argument("--test", action="store_true", help="Print live IR events")
     parser.add_argument("--device", default="", help="Override /dev/input/eventX")
@@ -268,28 +383,33 @@ def _cli() -> int:
             print(f"{path}: {name}")
         return 0
 
-    path = find_ir_device(args.device)
-    if not path:
-        print("IR zařízení nenalezeno. Zkus --list nebo zadej --device /dev/input/eventX.", file=sys.stderr)
-        return 1
+    if args.test:
+        import struct
 
-    dev_name = _read_device_name(path) or path
-    print(f"Naslouchám na {path} ({dev_name}) — mačkej tlačítka na ovladači (Ctrl+C pro konec)...")
-    try:
-        with open(path, "rb", buffering=0) as fh:
-            while True:
-                raw = fh.read(INPUT_EVENT_SIZE)
-                if not raw or len(raw) < INPUT_EVENT_SIZE:
-                    break
-                _sec, _usec, ev_type, ev_code, ev_val = struct.unpack(INPUT_EVENT_FMT, raw)
-                if ev_type == EV_MSC and ev_code == MSC_SCAN:
-                    print(f"  [SCAN] 0x{ev_val:x}")
-                elif ev_type == EV_KEY:
-                    key_str = KEY_CODE_NAMES.get(ev_code, f"CODE_{ev_code}")
-                    print(f"  [KEY]  {key_str} (value={ev_val})")
-    except KeyboardInterrupt:
+        enable_all_rc_protocols()
+        path = find_ir_device(args.device)
+        if not path:
+            print("IR zařízení nenalezeno. Zkus --list nebo zadej --device /dev/input/eventX.", file=sys.stderr)
+            return 1
+        dev_name = _read_device_name(path) or path
+        print(f"Naslouchám na {path} ({dev_name}) — mačkej tlačítka na ovladači (Ctrl+C pro konec)...")
+        try:
+            with open(path, "rb", buffering=0) as fh:
+                while True:
+                    raw = fh.read(INPUT_EVENT_SIZE)
+                    if not raw or len(raw) < INPUT_EVENT_SIZE:
+                        break
+                    _sec, _usec, ev_type, ev_code, ev_val = struct.unpack(INPUT_EVENT_FMT, raw)
+                    if ev_type == EV_MSC and ev_code == MSC_SCAN:
+                        print(f"  [SCAN] 0x{ev_val:x}")
+                    elif ev_type == EV_KEY:
+                        key_str = KEY_CODE_NAMES.get(ev_code, f"CODE_{ev_code}")
+                        print(f"  [KEY]  {key_str} (value={ev_val})")
+        except KeyboardInterrupt:
+            return 0
         return 0
-    return 0
+
+    return IrDaemon().run()
 
 
 if __name__ == "__main__":

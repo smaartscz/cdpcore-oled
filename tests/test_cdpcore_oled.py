@@ -49,17 +49,16 @@ def make_daemon(tmpdir: Path, **env_overrides: str):
     mock_serial._bus = mock_bus
     mock_device = MagicMock()
 
+    env_vars = {"OLED_IPC_PORT": "0", **env_overrides}
     with (
         patch.object(cdp, "i2c", return_value=mock_serial),
         patch.object(cdp, "sh1106", return_value=mock_device),
-        patch.object(cdp.IrController, "start"),
-        patch.object(cdp.WebConfigServer, "start"),
-        patch.dict(os.environ, env_overrides, clear=False),
+        patch.object(cdp, "get_runtime_dir", return_value=tmpdir / ".runtime"),
+        patch.dict(os.environ, env_vars, clear=False),
     ):
         daemon = cdp.OledDaemon()
         daemon.app_dir = tmpdir
         daemon.env_path = env_file
-        daemon.keymap_path = tmpdir / "ir_keymap.json"
         daemon.cover_cache_dir = tmpdir / "cover_cache"
     return daemon, mock_device, mock_bus
 
@@ -193,14 +192,13 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             daemon, _dev, _bus = make_daemon(Path(tmp))
             daemon.last_volume = 40
-            with patch.object(daemon.session, "post"):
-                daemon.handle_ir_action("volume_up")
-                self.assertEqual(daemon.last_volume, 45)
-                self.assertGreater(daemon.volume_overlay_until, time.monotonic())
+            daemon.handle_ir_action("volume_up")
+            self.assertEqual(daemon.last_volume, 45)
+            self.assertGreater(daemon.volume_overlay_until, time.monotonic())
 
-                daemon.handle_ir_action("next")
-                self.assertEqual(daemon.skip_anim_dir, 1)
-                self.assertGreater(daemon.skip_anim_until, time.monotonic())
+            daemon.handle_ir_action("next")
+            self.assertEqual(daemon.skip_anim_dir, 1)
+            self.assertGreater(daemon.skip_anim_until, time.monotonic())
 
 
 class TestIrControlAndWebUi(unittest.TestCase):

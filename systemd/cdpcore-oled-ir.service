@@ -1,0 +1,15 @@
+[Unit]
+Description=CDPcore OLED IR Remote Service (evdev)
+After=cdpcore-oled.service
+Wants=cdpcore-oled.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cdpcore-oled
+EnvironmentFile=-/opt/cdpcore-oled/.env
+ExecStart=/opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/ir_control.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
