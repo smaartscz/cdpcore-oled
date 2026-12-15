@@ -1622,16 +1622,17 @@ class OledDaemon:
 
         if mode == "paused":
             cx = WIDTH // 2 + ox
-            pulse = int(round(4.0 * math.sin(now * 4.5)))
+            pulse = int(round(2.0 * math.sin(now * 3.5)))
+            bob = int(round(1.0 * math.cos(now * 3.5)))
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
                 radius=4,
                 outline="white",
                 fill="black",
             )
-            # Smooth pulsing pause icon
-            draw.rectangle((cx - 10 - pulse, y0 + 10, cx - 4 - pulse, y0 + 28), fill="white")
-            draw.rectangle((cx + 4 + pulse, y0 + 10, cx + 10 + pulse, y0 + 28), fill="white")
+            # Original pulsing + bobbing pause icon at full 30Hz
+            draw.rectangle((cx - 10 - pulse, y0 + 10 + bob, cx - 4 - pulse, y0 + 28 + bob), fill="white")
+            draw.rectangle((cx + 4 + pulse, y0 + 10 + bob, cx + 10 + pulse, y0 + 28 + bob), fill="white")
             draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
             return
 
