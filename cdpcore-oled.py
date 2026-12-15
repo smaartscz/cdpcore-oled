@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import requests
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 from luma.core.interface.serial import i2c
 from luma.core.render import canvas
 from luma.oled.device import sh1106
@@ -252,7 +252,7 @@ def draw_scrolling_text(
 
 
 def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
-    """Fetch cover image (following redirects) and convert to 1-bit Floyd-Steinberg."""
+    """Fetch cover image (following redirects) and convert to crisp 1-bit OLED art."""
     try:
         resp = requests.get(cover_url, allow_redirects=True, timeout=COVER_TIMEOUT_SEC)
         resp.raise_for_status()
@@ -263,6 +263,11 @@ def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
                 (COVER_IMG_SIZE, COVER_IMG_SIZE),
                 method=Image.Resampling.LANCZOS,
             )
+            # Flat / nearly-black / featureless covers (e.g. That's the Spirit) -> CD fallback
+            stddev = ImageStat.Stat(gray).stddev[0]
+            if stddev < 18.0:
+                return None
+
             # Auto-invert bright white-background covers so OLED stays mostly black
             w, h = gray.size
             corners = [
@@ -273,15 +278,17 @@ def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
             ]
             if sum(corners) / 4.0 > 195:
                 gray = ImageOps.invert(gray)
-            # Suppress subtle background grain near black before dithering
-            gray = gray.point(lambda p: 0 if p < 32 else p)
-            gray = ImageEnhance.Contrast(gray).enhance(1.3)
-            gray = ImageEnhance.Sharpness(gray).enhance(1.4)
-            dithered = gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
-            pixels = list(dithered.getdata())
-            if not pixels or (sum(1 for p in pixels if p > 0) / len(pixels)) < 0.03:
+
+            gray = ImageOps.autocontrast(gray, cutoff=2)
+            # Clean binary threshold (no Floyd-Steinberg salt-and-pepper dot noise)
+            mono = gray.convert("1", dither=Image.Dither.NONE)
+            pixels = list(mono.getdata())
+            if not pixels:
                 return None
-            return dithered
+            lit_ratio = sum(1 for p in pixels if p > 0) / len(pixels)
+            if lit_ratio < 0.05 or lit_ratio > 0.95:
+                return None
+            return mono
     except Exception:
         return None
 
