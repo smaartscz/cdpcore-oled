@@ -61,6 +61,7 @@ COVER_BOX_SIZE = 38
 COVER_IMG_SIZE = 36
 COVER_TIMEOUT_SEC = 4.0
 VOLUME_OVERLAY_SEC = 3.0
+SKIP_ANIM_SEC = 0.6
 
 # Scrolling text constants
 SCROLL_PAUSE_SEC = 1.5
@@ -245,6 +246,18 @@ def draw_large_muted_speaker(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> Non
     )
     draw.line((x0 + 16, y0 + 5, x0 + 24, y0 + 15), fill="white", width=2)
     draw.line((x0 + 16, y0 + 15, x0 + 24, y0 + 5), fill="white", width=2)
+
+
+def draw_skip_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, direction: int) -> None:
+    """Draw a crisp 28x16 skip-next (direction=1) or skip-prev (direction=-1) icon."""
+    if direction >= 0:
+        draw.polygon([(cx - 13, cy - 7), (cx - 13, cy + 7), (cx - 3, cy)], fill="white")
+        draw.polygon([(cx - 2, cy - 7), (cx - 2, cy + 7), (cx + 8, cy)], fill="white")
+        draw.rectangle((cx + 10, cy - 7, cx + 13, cy + 7), fill="white")
+    else:
+        draw.rectangle((cx - 13, cy - 7, cx - 10, cy + 7), fill="white")
+        draw.polygon([(cx - 8, cy), (cx + 2, cy - 7), (cx + 2, cy + 7)], fill="white")
+        draw.polygon([(cx + 3, cy), (cx + 13, cy - 7), (cx + 13, cy + 7)], fill="white")
 
 
 def draw_scrolling_text(
@@ -589,6 +602,9 @@ class OledDaemon:
         self.last_volume: int | None = None
         self.last_muted: bool | None = None
         self.volume_overlay_until = 0.0
+        self.skip_anim_start = 0.0
+        self.skip_anim_until = 0.0
+        self.skip_anim_dir = 1
 
         self.ir_controller = IrController(
             on_action=self.handle_ir_action,
@@ -633,6 +649,11 @@ class OledDaemon:
         if action == "power":
             self.shutdown_requested = True
             return
+        if action in ("next", "prev"):
+            now = time.monotonic()
+            self.skip_anim_dir = 1 if action == "next" else -1
+            self.skip_anim_start = now
+            self.skip_anim_until = now + SKIP_ANIM_SEC
 
         endpoint = action
         payload: dict[str, Any] | None = None
@@ -856,6 +877,23 @@ class OledDaemon:
                         fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * (vol / 100.0)))
                         if fill_x > bar_x0:
                             draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
+            return
+
+        if now < self.skip_anim_until and mode not in ("connecting", "error", "powering_off"):
+            p = max(0.0, min(1.0, (now - self.skip_anim_start) / SKIP_ANIM_SEC))
+            # Ease-out glide across the center
+            eased = 1.0 - (1.0 - p) * (1.0 - p)
+            slide_px = int(round((-18 + 36 * eased) * self.skip_anim_dir))
+            skip_label = "DALŠÍ SKLADBA" if self.skip_anim_dir >= 0 else "PŘEDCHOZÍ"
+            with canvas(self.device) as draw:
+                draw.rounded_rectangle(
+                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                    radius=4,
+                    outline="white",
+                    fill="black",
+                )
+                draw_skip_icon(draw, WIDTH // 2 + ox + slide_px, y0 + 22, self.skip_anim_dir)
+                draw_centered_text(draw, skip_label, y0 + 39, self.font_10, WIDTH // 2 + ox)
             return
 
         if mode == "connecting":
