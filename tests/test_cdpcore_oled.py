@@ -37,8 +37,8 @@ def load_cdpcore_oled_module():
 cdp = load_cdpcore_oled_module()
 
 
-def make_daemon(tmpdir: Path, **env_overrides: str):
-    """Instantiate OledDaemon with mocked I2C/SH1106/WebGUI/IR threads."""
+def make_daemon(tmpdir: Path, testcase: unittest.TestCase | None = None, **env_overrides: str):
+    """Instantiate OledDaemon with mocked I2C/SH1106 hardware."""
     env_file = tmpdir / ".env"
     lines = [f"{k}={v}" for k, v in env_overrides.items()]
     if lines:
@@ -60,6 +60,8 @@ def make_daemon(tmpdir: Path, **env_overrides: str):
         daemon.app_dir = tmpdir
         daemon.env_path = env_file
         daemon.cover_cache_dir = tmpdir / "cover_cache"
+    if testcase is not None and daemon._ipc_sock is not None:
+        testcase.addCleanup(daemon._ipc_sock.close)
     return daemon, mock_device, mock_bus
 
 
@@ -98,7 +100,7 @@ class TestHelpersAndImageProcessing(unittest.TestCase):
 class TestDaemonStateAndDisplay(unittest.TestCase):
     def test_api_timeout_after_20s_and_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            daemon, _dev, _bus = make_daemon(Path(tmp))
+            daemon, _dev, _bus = make_daemon(Path(tmp), self)
             daemon.api_ok = False
             mode1 = daemon.resolve_screen_mode()
             self.assertEqual(mode1, "connecting")
@@ -115,7 +117,7 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
     def test_ir_power_standby_toggle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            daemon, dev, _bus = make_daemon(Path(tmp))
+            daemon, dev, _bus = make_daemon(Path(tmp), self)
             self.assertFalse(daemon.manual_display_off)
 
             daemon.handle_ir_action("power")
@@ -131,7 +133,7 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
     def test_playback_night_dim_and_disable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            daemon, _dev, _bus = make_daemon(Path(tmp), OLED_CONTRAST="80", OLED_PLAYBACK_DIM_SEC="15")
+            daemon, _dev, _bus = make_daemon(Path(tmp), self, OLED_CONTRAST="80", OLED_PLAYBACK_DIM_SEC="15")
             daemon.api_ok = True
             daemon.status_data = {"state": "playing", "track_number": 1}
             now = time.monotonic()
@@ -150,7 +152,7 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
     def test_dirty_page_batching_skips_unchanged_pages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            daemon, _dev, bus = make_daemon(Path(tmp))
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
             daemon.api_ok = True
             daemon.status_data = {"state": "tray_open"}
             now = time.monotonic()
@@ -164,7 +166,7 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
     def test_cover_cache_upload_and_lru_prune(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            daemon, _dev, _bus = make_daemon(Path(tmp))
+            daemon, _dev, _bus = make_daemon(Path(tmp), self)
             daemon.status_data = {
                 "disc_id": "TEST_DISC_123",
                 "artist": "Test Artist",
@@ -190,7 +192,7 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
     def test_ir_volume_and_skip_overlays(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            daemon, _dev, _bus = make_daemon(Path(tmp))
+            daemon, _dev, _bus = make_daemon(Path(tmp), self)
             daemon.last_volume = 40
             daemon.handle_ir_action("volume_up")
             self.assertEqual(daemon.last_volume, 45)
