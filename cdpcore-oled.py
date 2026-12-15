@@ -62,6 +62,7 @@ CONNECT_ERROR_TIMEOUT_SEC = 20.0
 ORBIT_INTERVAL_SEC = 45.0
 ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
+DISC_WELCOME_SEC = 4.5
 
 # Linux CD-ROM ioctl constants (<linux/cdrom.h>)
 CDROM_DRIVE_STATUS = 0x5326
@@ -180,6 +181,15 @@ def draw_centered_text(
     tw = bbox[2] - bbox[0]
     x = x_center - tw // 2 - bbox[0]
     draw.text((x, y), text, font=font, fill=fill)
+
+
+def format_track_count_cs(count: int) -> str:
+    """Format Czech track count label (1 skladba, 2-4 skladby, 5+ skladeb)."""
+    if count == 1:
+        return "1 skladba"
+    if 2 <= count <= 4:
+        return f"{count} skladby"
+    return f"{count} skladeb"
 
 
 def format_mmss(seconds: float | int | None) -> str:
@@ -647,6 +657,10 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
         )
+        self.disc_welcome_sec = max(
+            0.0,
+            float(os.environ.get("OLED_DISC_WELCOME_SEC", str(DISC_WELCOME_SEC))),
+        )
         raw_time_mode = os.environ.get("OLED_TIME_MODE", "elapsed").strip().lower()
         self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
@@ -723,6 +737,9 @@ class OledDaemon:
         self.skip_anim_start = 0.0
         self.skip_anim_until = 0.0
         self.skip_anim_dir = 1
+        self._last_welcome_disc: tuple[Any, ...] | None = None
+        self.disc_welcome_start = 0.0
+        self.disc_welcome_until = 0.0
         self._last_preview_write = 0.0
         self._last_status_write = 0.0
         self._ipc_sock: socket.socket | None = None
@@ -831,6 +848,13 @@ class OledDaemon:
         if "OLED_PLAYBACK_DIM_SEC" in cfg:
             try:
                 self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
+            except ValueError:
+                pass
+        if "OLED_DISC_WELCOME_SEC" in cfg:
+            try:
+                self.disc_welcome_sec = max(0.0, float(cfg["OLED_DISC_WELCOME_SEC"]))
+                if self.disc_welcome_sec == 0.0:
+                    self.disc_welcome_until = 0.0
             except ValueError:
                 pass
         if "OLED_TIME_MODE" in cfg:
@@ -1375,6 +1399,9 @@ class OledDaemon:
                 draw_centered_text(draw, line2, y0 + 39, self.font_10, cx)
             return
 
+        if mode in ("drive_disconnected", "non_audio", "tray_open"):
+            self._last_welcome_disc = None
+
         if mode == "drive_disconnected":
             draw_disconnected_drive_icon(draw, 22 + ox, y0 + 28)
             draw.text((46 + ox, y0 + 14), "Mechanika", font=self.font_11_bold, fill="white")
@@ -1416,6 +1443,7 @@ class OledDaemon:
             return
 
         if mode == "truly_empty":
+            self._last_welcome_disc = None
             if now - self.last_empty_move >= EMPTY_SAVER_INTERVAL_SEC:
                 self.last_empty_move = now
                 step = int(now // EMPTY_SAVER_INTERVAL_SEC)
@@ -1437,6 +1465,14 @@ class OledDaemon:
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
         track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
 
+        disc_id = str(self.status_data.get("disc_id") or "")
+        welcome_key = (disc_id, album, artist, int(total or 0))
+        if (disc_id or album) and welcome_key != self._last_welcome_disc:
+            self._last_welcome_disc = welcome_key
+            if self.disc_welcome_sec > 0:
+                self.disc_welcome_start = now
+                self.disc_welcome_until = now + self.disc_welcome_sec
+
         if mode == "paused":
             cx = WIDTH // 2 + ox
             pulse = int(round(2.0 * math.sin(now * 3.5)))
@@ -1453,7 +1489,6 @@ class OledDaemon:
             draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
             return
 
-        disc_id = str(self.status_data.get("disc_id") or "")
         cover_key = (disc_id, artist, album, total)
         cover_bmp = self.ensure_cover_for_album(cover_key, disc_id, artist, album, total)
 
@@ -1484,6 +1519,43 @@ class OledDaemon:
                 16,
                 cd_angle,
             )
+
+        if now < self.disc_welcome_until:
+            welcome_elapsed = now - self.disc_welcome_start
+            # Start scrolling almost immediately so long album/artist names are readable within 4.5s
+            fast_scroll = welcome_elapsed + 1.2
+            draw_scrolling_text(
+                draw,
+                album or artist or "Audio CD",
+                rx,
+                y0 + 2,
+                max_w,
+                self.font_11_bold,
+                fast_scroll,
+                TITLE_SCROLL_SPEED,
+            )
+            if album and artist and artist != album:
+                draw_scrolling_text(
+                    draw,
+                    artist,
+                    rx,
+                    y0 + 17,
+                    max_w,
+                    self.font_10,
+                    fast_scroll,
+                    ARTIST_SCROLL_SPEED,
+                )
+            if total:
+                draw.text((rx, y0 + 31), format_track_count_cs(int(total)), font=self.font_10, fill="white")
+            rem_ratio = max(0.0, min(1.0, (self.disc_welcome_until - now) / max(0.1, self.disc_welcome_sec)))
+            bar_x0 = ox + 1
+            bar_x1 = WIDTH - 2
+            bar_y = y0 + 50
+            draw.rectangle((bar_x0, bar_y, bar_x1, bar_y + 2), outline="white", fill="black")
+            fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * rem_ratio))
+            if fill_x > bar_x0:
+                draw.rectangle((bar_x0, bar_y, fill_x, bar_y + 2), fill="white")
+            return
 
         # Right Row 1 (y0 + 1): state icon (or muted speaker) + track/total + elapsed (or PŘIPR.)
         buffering = bool(self.status_data.get("buffering", False))

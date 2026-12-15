@@ -224,6 +224,41 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.apply_runtime_config({"OLED_TIME_MODE": "elapsed"})
             self.assertEqual(daemon.time_display_mode, "elapsed")
 
+    def test_disc_welcome_card_triggers_and_resets_on_eject(self) -> None:
+        self.assertEqual(cdp.format_track_count_cs(1), "1 skladba")
+        self.assertEqual(cdp.format_track_count_cs(3), "3 skladby")
+        self.assertEqual(cdp.format_track_count_cs(11), "11 skladeb")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
+            daemon.api_ok = True
+            daemon.status_data = {
+                "state": "playing",
+                "disc_id": "DISC_ABC",
+                "album": "Mutter",
+                "artist": "Rammstein",
+                "tracks_total": 11,
+                "track_number": 1,
+                "track_title": "Mein Herz brennt",
+                "elapsed": 5,
+                "duration": 280,
+            }
+            now = time.monotonic()
+            daemon.render(now, "playing")
+            self.assertGreater(daemon.disc_welcome_until, now)
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
+            # Ejecting/empty resets welcome memory so re-inserting triggers it again
+            daemon.status_data = {"state": "idle"}
+            daemon.render(now + 5.0, "truly_empty")
+            self.assertIsNone(daemon._last_welcome_disc)
+
+            # Setting OLED_DISC_WELCOME_SEC=0 disables welcome card
+            daemon.apply_runtime_config({"OLED_DISC_WELCOME_SEC": "0"})
+            daemon.status_data = {"state": "playing", "disc_id": "DISC_XYZ", "album": "Test", "tracks_total": 5}
+            daemon.render(now + 6.0, "playing")
+            self.assertEqual(daemon.disc_welcome_until, 0.0)
+
     def test_night_schedule_window_and_contrast(self) -> None:
         from datetime import datetime
 
