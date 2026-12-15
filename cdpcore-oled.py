@@ -524,7 +524,7 @@ class OledDaemon:
             with canvas(self.device) as draw:
                 draw_spinning_cd(draw, 22 + ox, y0 + 28, 14, angle)
                 draw.text((46 + ox, y0 + 14), f"Načítám{dots}", font=self.font_11_bold, fill="white")
-                draw.text((46 + ox, y0 + 32), "Čtení TOC", font=self.font_10, fill="white")
+                draw.text((46 + ox, y0 + 32), "Čtení disku", font=self.font_10, fill="white")
             return
 
         if mode == "tray_open":
