@@ -930,10 +930,13 @@ class OledDaemon:
             self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         if "OLED_NIGHT_SCHEDULE_ENABLED" in cfg:
             self.night_schedule_enabled = str(cfg["OLED_NIGHT_SCHEDULE_ENABLED"]).strip().lower() in ("1", "true", "yes")
+            self._night_window_cache_until = 0.0
         if "OLED_NIGHT_START" in cfg and _parse_hhmm(cfg["OLED_NIGHT_START"]) is not None:
             self.night_start = cfg["OLED_NIGHT_START"].strip()
+            self._night_window_cache_until = 0.0
         if "OLED_NIGHT_END" in cfg and _parse_hhmm(cfg["OLED_NIGHT_END"]) is not None:
             self.night_end = cfg["OLED_NIGHT_END"].strip()
+            self._night_window_cache_until = 0.0
         if "OLED_NIGHT_CONTRAST" in cfg:
             try:
                 self.night_contrast = max(1, min(255, int(cfg["OLED_NIGHT_CONTRAST"])))

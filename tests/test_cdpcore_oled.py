@@ -306,11 +306,12 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             )
             daemon.api_ok = True
             daemon.status_data = {"state": "playing", "track_number": 1}
+            now = time.monotonic()
             with patch.object(cdp, "is_in_night_window", return_value=True):
-                daemon.update_idle_management(time.monotonic(), "playing")
+                daemon.update_idle_management(now, "playing")
                 self.assertEqual(daemon._target_contrast, 12)
             with patch.object(cdp, "is_in_night_window", return_value=False):
-                daemon.update_idle_management(time.monotonic(), "playing")
+                daemon.update_idle_management(now + 6.0, "playing")
                 self.assertEqual(daemon._target_contrast, 80)
 
     def test_drive_disconnected_detection_and_render(self) -> None:
