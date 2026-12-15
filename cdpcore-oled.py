@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -26,8 +28,13 @@ try:
     from smbus2 import i2c_msg
 except ImportError:  # pragma: no cover - optional fallback
     i2c_msg = None  # type: ignore[assignment]
-from ir_control import IrController, load_ir_keymap
-from web_ui import WebConfigServer
+from runtime_ipc import (
+    DEFAULT_OLED_IPC_PORT,
+    atomic_write_bytes,
+    atomic_write_json,
+    get_runtime_dir,
+    load_env_file,
+)
 
 try:
     import fcntl
@@ -574,7 +581,7 @@ class OledDaemon:
     def __init__(self) -> None:
         self.app_dir = Path(__file__).resolve().parent
         self.env_path = self.app_dir / ".env"
-        self.keymap_path = self.app_dir / "ir_keymap.json"
+        self.runtime_dir = get_runtime_dir(self.app_dir)
         load_env_file(self.env_path)
 
         i2c_port = int(os.environ.get("OLED_I2C_PORT", "1"))
@@ -597,9 +604,7 @@ class OledDaemon:
             parsed._replace(path="/cover", query="", fragment="")
         )
         self.discogs_token = os.environ.get("DISCOGS_TOKEN", "").strip()
-        self.web_port = int(os.environ.get("OLED_WEB_PORT", "8090"))
-        self.ir_enabled = os.environ.get("IR_ENABLED", "1").lower() in ("1", "true", "yes")
-        self.ir_device = os.environ.get("IR_DEVICE", "").strip()
+        self.ipc_port = int(os.environ.get("OLED_IPC_PORT", str(DEFAULT_OLED_IPC_PORT)))
 
         self.i2c_addr = i2c_addr
         self.serial = i2c(port=i2c_port, address=i2c_addr)
@@ -658,28 +663,98 @@ class OledDaemon:
         self.skip_anim_start = 0.0
         self.skip_anim_until = 0.0
         self.skip_anim_dir = 1
+        self._last_preview_write = 0.0
+        self._last_status_write = 0.0
+        self._ipc_sock: socket.socket | None = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", self.ipc_port))
+            sock.setblocking(False)
+            self._ipc_sock = sock
+        except OSError:
+            self._ipc_sock = None
 
-        self.ir_controller = IrController(
-            on_action=self.handle_ir_action,
-            device_path=self.ir_device,
-            keymap=load_ir_keymap(self.keymap_path),
-        )
-        if self.ir_enabled:
-            self.ir_controller.start()
+    def _poll_ipc_events(self) -> None:
+        """Process local UDP notifications from IR and WebGUI services."""
+        if self._ipc_sock is None:
+            return
+        while True:
+            try:
+                raw, _addr = self._ipc_sock.recvfrom(2048)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(msg, dict):
+                continue
+            event = msg.get("event")
+            if event == "reload_config":
+                load_env_file(self.env_path, override=True)
+                self.apply_runtime_config(dict(os.environ))
+            elif event == "reload_cover":
+                self.clear_cover_cache()
+            elif event == "ir_action":
+                action = str(msg.get("action") or "")
+                if action:
+                    self._apply_ir_visual(
+                        action,
+                        volume=msg.get("volume"),
+                        muted=msg.get("muted"),
+                    )
 
-        self.web_server = WebConfigServer(
-            port=self.web_port,
-            env_path=self.env_path,
-            keymap_path=self.keymap_path,
-            get_last_ir=self.ir_controller.get_last_event,
-            on_config_saved=self.apply_runtime_config,
-            on_keymap_saved=self.ir_controller.set_keymap,
-            get_status=self.get_web_status,
-            on_clear_cache=self.clear_all_cover_cache,
-            on_upload_cover=self.upload_custom_cover,
-            get_preview_png=self.get_preview_png,
-        )
-        self.web_server.start()
+    def _apply_ir_visual(
+        self,
+        action: str,
+        volume: Any = None,
+        muted: Any = None,
+    ) -> None:
+        """Apply immediate OLED visual reaction to an IR event."""
+        self.last_playback_activity = time.monotonic()
+        if action == "power":
+            self.manual_display_off = not self.manual_display_off
+            if self.manual_display_off:
+                self._last_pages = [None] * 8
+                self.device.clear()
+                self.device.hide()
+                self.is_asleep = True
+            else:
+                self._wake_display()
+            return
+        if action in ("next", "prev"):
+            now = time.monotonic()
+            self.skip_anim_dir = 1 if action == "next" else -1
+            self.skip_anim_start = now
+            self.skip_anim_until = now + SKIP_ANIM_SEC
+        elif action in ("volume_up", "volume_down"):
+            if volume is not None:
+                self.last_volume = max(0, min(100, int(volume)))
+            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
+        elif action == "mute":
+            if muted is not None:
+                self.last_muted = bool(muted)
+            else:
+                self.last_muted = not bool(self.last_muted)
+            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
+
+    def _publish_runtime_state(self, now: float, preview_dirty: bool) -> None:
+        """Publish live status JSON and scaled OLED preview PNG to runtime_dir."""
+        if now - self._last_status_write >= 1.0:
+            self._last_status_write = now
+            try:
+                atomic_write_json(self.runtime_dir / "status.json", self.get_web_status())
+            except OSError:
+                pass
+        if preview_dirty and (now - self._last_preview_write >= 0.4):
+            self._last_preview_write = now
+            try:
+                atomic_write_bytes(self.runtime_dir / "preview.png", self.get_preview_png())
+            except OSError:
+                pass
 
     def apply_runtime_config(self, cfg: dict[str, str]) -> None:
         """Apply live-updatable settings saved from WebGUI."""
@@ -707,52 +782,13 @@ class OledDaemon:
             self.cover_url = urlunparse(parsed._replace(path="/cover", query="", fragment=""))
 
     def handle_ir_action(self, action: str) -> None:
-        """Translate mapped IR remote action into CDPcore API request."""
-        self.last_playback_activity = time.monotonic()
-        if action == "power":
-            self.manual_display_off = not self.manual_display_off
-            if self.manual_display_off:
-                self._last_pages = [None] * 8
-                self.device.clear()
-                self.device.hide()
-                self.is_asleep = True
-            else:
-                self._wake_display()
-            return
-        if action in ("next", "prev"):
-            now = time.monotonic()
-            self.skip_anim_dir = 1 if action == "next" else -1
-            self.skip_anim_start = now
-            self.skip_anim_until = now + SKIP_ANIM_SEC
-
-        endpoint = action
-        payload: dict[str, Any] | None = None
-        if action == "play_pause":
-            raw_state = str(self.status_data.get("state") or "").lower()
-            endpoint = "pause" if raw_state == "playing" else "play"
-        elif action in ("volume_up", "volume_down"):
+        """Handle local IR visual trigger (used directly in tests or via IPC)."""
+        if action in ("volume_up", "volume_down"):
             cur = self.last_volume if self.last_volume is not None else 50
             delta = 5 if action == "volume_up" else -5
-            new_vol = max(0, min(100, cur + delta))
-            self.last_volume = new_vol
-            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
-            endpoint = "volume"
-            payload = {"volume": new_vol}
-        elif action == "mute":
-            self.last_muted = not bool(self.last_muted)
-            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
-
-        def post_worker() -> None:
-            try:
-                self.session.post(
-                    f"{self.api_base_url}/{endpoint}",
-                    json=payload,
-                    timeout=API_TIMEOUT_SEC,
-                )
-            except requests.RequestException:
-                pass
-
-        threading.Thread(target=post_worker, daemon=True).start()
+            self._apply_ir_visual(action, volume=max(0, min(100, cur + delta)))
+        else:
+            self._apply_ir_visual(action)
 
     def get_preview_png(self) -> bytes:
         """Render current 128x64 OLED frame scaled 3x as crisp PNG bytes."""
@@ -1094,6 +1130,7 @@ class OledDaemon:
     def render(self, now: float, mode: str) -> None:
         """Render the current screen to the OLED, skipping unchanged frames."""
         if self.is_asleep:
+            self._publish_runtime_state(now, preview_dirty=False)
             return
 
         if mode in ("truly_empty", "tray_open", "non_audio"):
@@ -1104,20 +1141,23 @@ class OledDaemon:
         self._draw_frame(draw, now, mode)
         with self._preview_lock:
             self._last_frame_image = frame
-        self._flush_dirty_pages(frame.tobytes())
+        dirty = self._flush_dirty_pages(frame.tobytes())
+        self._publish_runtime_state(now, preview_dirty=dirty)
 
-    def _flush_dirty_pages(self, raw: bytes) -> None:
+    def _flush_dirty_pages(self, raw: bytes) -> bool:
         """Send only changed 8-px pages (128 B each) batched in one I2C ioctl."""
         bus = getattr(self.serial, "_bus", None)
         use_rdwr = i2c_msg is not None and bus is not None and hasattr(bus, "i2c_rdwr")
         row_bytes = WIDTH // 8  # 16 bytes per row in 1-bit Pillow buffer
         msgs: list[Any] = []
+        any_dirty = False
 
         for page in range(8):
             page_raw = raw[page * 128 : (page + 1) * 128]
             if page_raw == self._last_pages[page]:
                 continue
             self._last_pages[page] = page_raw
+            any_dirty = True
 
             page_buf = bytearray(WIDTH)
             for col_byte in range(row_bytes):
@@ -1140,6 +1180,7 @@ class OledDaemon:
 
         if use_rdwr and msgs:
             bus.i2c_rdwr(*msgs)
+        return any_dirty
 
     def _draw_frame(self, draw: ImageDraw.ImageDraw, now: float, mode: str) -> None:
         ox, oy = self.current_orbit(now, mode)
@@ -1428,6 +1469,7 @@ class OledDaemon:
 
         while not self.shutdown_requested:
             now = time.monotonic()
+            self._poll_ipc_events()
             self.poll_api(now)
             raw_state = str(self.status_data.get("state") or "idle").lower()
             has_error = bool(self.status_data.get("error") or self.status_data.get("error_message"))
@@ -1446,8 +1488,11 @@ class OledDaemon:
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
-        self.ir_controller.stop()
-        self.web_server.stop()
+        if self._ipc_sock is not None:
+            try:
+                self._ipc_sock.close()
+            except OSError:
+                pass
         play_shutdown_animation(self.device, self.font_15)
         return 0
 

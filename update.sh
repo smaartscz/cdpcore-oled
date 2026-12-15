@@ -34,11 +34,14 @@ fi
 echo "==> Aktualizuji Python závislosti..."
 "${INSTALL_DIR}/venv/bin/pip" install -r "${INSTALL_DIR}/requirements.txt"
 
-echo "==> Aktualizuji systemd služby a restartuji démona..."
+echo "==> Aktualizuji systemd služby a restartuji démony..."
 cp "${INSTALL_DIR}/systemd/cdpcore-oled-boot.service" /etc/systemd/system/
 cp "${INSTALL_DIR}/systemd/cdpcore-oled.service" /etc/systemd/system/
+cp "${INSTALL_DIR}/systemd/cdpcore-oled-ir.service" /etc/systemd/system/
+cp "${INSTALL_DIR}/systemd/cdpcore-oled-web.service" /etc/systemd/system/
 systemctl daemon-reload
-systemctl restart cdpcore-oled.service
+systemctl enable cdpcore-oled-ir.service cdpcore-oled-web.service >/dev/null 2>&1 || true
+systemctl restart cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service
 
 echo "==> Aktualizace dokončena ($(git -C "${INSTALL_DIR}" rev-parse --abbrev-ref HEAD) @ $(git -C "${INSTALL_DIR}" log -n 1 --oneline))."
-systemctl status cdpcore-oled.service --no-pager || true
+systemctl status cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service --no-pager || true

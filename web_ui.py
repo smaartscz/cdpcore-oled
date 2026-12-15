@@ -4,22 +4,34 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+
+from PIL import Image, ImageOps
 
 from ir_control import (
     DEFAULT_KEYMAP,
     list_input_devices,
     load_ir_keymap,
     save_ir_keymap,
+)
+from runtime_ipc import (
+    get_runtime_dir,
+    load_env_file,
+    read_json_safe,
+    send_oled_event,
 )
 
 ENV_KEYS = (
@@ -1075,12 +1087,18 @@ class WebConfigServer:
                 if self.path == "/api/service/restart":
                     def _restart() -> None:
                         threading.Event().wait(0.3)
-                        subprocess.Popen(["systemctl", "restart", "cdpcore-oled.service"])
+                        subprocess.Popen([
+                            "systemctl",
+                            "restart",
+                            "cdpcore-oled.service",
+                            "cdpcore-oled-ir.service",
+                            "cdpcore-oled-web.service",
+                        ])
 
                     threading.Thread(target=_restart, daemon=True).start()
                     self._send_json({
                         "ok": True,
-                        "message": "Služba cdpcore-oled.service se restartuje…",
+                        "message": "Služby (OLED, IR, WebGUI) se restartují…",
                     })
                     return
 
@@ -1110,3 +1128,118 @@ class WebConfigServer:
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
+
+
+class WebUiDaemon:
+    """Standalone WebGUI service communicating with OLED & IR via runtime_ipc."""
+
+    def __init__(self, app_dir: Path | None = None) -> None:
+        self.app_dir = app_dir or Path(__file__).resolve().parent
+        self.env_path = self.app_dir / ".env"
+        self.keymap_path = self.app_dir / "ir_keymap.json"
+        self.cover_cache_dir = self.app_dir / "cover_cache"
+        self.runtime_dir = get_runtime_dir(self.app_dir)
+        load_env_file(self.env_path)
+
+        self.port = int(os.environ.get("OLED_WEB_PORT", "8090"))
+        self.ipc_port = int(os.environ.get("OLED_IPC_PORT", "8091"))
+        self._stop_event = threading.Event()
+        self.server = WebConfigServer(
+            port=self.port,
+            env_path=self.env_path,
+            keymap_path=self.keymap_path,
+            get_last_ir=self.get_last_ir,
+            on_config_saved=self.on_config_saved,
+            on_keymap_saved=self.on_keymap_saved,
+            get_status=self.get_status,
+            on_clear_cache=self.clear_cache,
+            on_upload_cover=self.upload_cover,
+            get_preview_png=self.get_preview_png,
+        )
+
+    def get_last_ir(self) -> dict[str, Any]:
+        return read_json_safe(self.runtime_dir / "ir_last.json")
+
+    def on_config_saved(self, _cfg: dict[str, str]) -> None:
+        send_oled_event("reload_config", port=self.ipc_port)
+
+    def on_keymap_saved(self, _km: dict[str, str]) -> None:
+        send_oled_event("reload_keymap", port=self.ipc_port)
+
+    def get_status(self) -> dict[str, Any]:
+        st = read_json_safe(self.runtime_dir / "status.json")
+        cache_files = list(self.cover_cache_dir.glob("*.png")) if self.cover_cache_dir.is_dir() else []
+        cache_bytes = sum(p.stat().st_size for p in cache_files if p.is_file())
+        st.setdefault("api_ok", False)
+        st.setdefault("state", "offline")
+        st["cache_count"] = len(cache_files)
+        st["cache_bytes"] = cache_bytes
+        return st
+
+    def clear_cache(self) -> int:
+        removed = 0
+        if self.cover_cache_dir.is_dir():
+            for path in self.cover_cache_dir.glob("*.png"):
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        send_oled_event("reload_cover", port=self.ipc_port)
+        return removed
+
+    def upload_cover(self, raw_bytes: bytes) -> str:
+        st = read_json_safe(self.runtime_dir / "status.json")
+        disc_id = str(st.get("disc_id") or "")
+        artist = str(st.get("artist") or st.get("album") or "")
+        album = str(st.get("album") or "")
+        total = st.get("tracks_total") or 0
+        if not disc_id and not artist and not album:
+            raise RuntimeError("Momentálně není vložené žádné CD s metadaty.")
+
+        with Image.open(BytesIO(raw_bytes)) as img:
+            gray = ImageOps.fit(
+                img.convert("L"),
+                (36, 36),
+                method=Image.Resampling.LANCZOS,
+            )
+            gray = ImageOps.autocontrast(gray, cutoff=2)
+            bmp = gray.convert("1", dither=Image.Dither.NONE)
+
+        self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
+        if disc_id:
+            safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
+            cache_path = self.cover_cache_dir / f"{safe}.png"
+        else:
+            digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
+            cache_path = self.cover_cache_dir / f"meta_{digest}.png"
+        bmp.save(cache_path, format="PNG")
+        send_oled_event("reload_cover", port=self.ipc_port)
+        return cache_path.name
+
+    def get_preview_png(self) -> bytes:
+        preview_path = self.runtime_dir / "preview.png"
+        if preview_path.is_file():
+            try:
+                return preview_path.read_bytes()
+            except OSError:
+                pass
+        blank = Image.new("1", (384, 192), 0)
+        buf = BytesIO()
+        blank.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def run(self) -> int:
+        signal.signal(signal.SIGTERM, lambda *_: self._stop_event.set())
+        signal.signal(signal.SIGINT, lambda *_: self._stop_event.set())
+        self.server.start()
+        try:
+            while not self._stop_event.is_set():
+                self._stop_event.wait(1.0)
+        finally:
+            self.server.stop()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(WebUiDaemon().run())
