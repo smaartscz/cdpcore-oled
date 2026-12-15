@@ -810,6 +810,8 @@ class OledDaemon:
             self.cover_bitmap = bmp
             self.cover_fetching_key = None
         return cache_path.name
+
+    def _cover_cache_path(self, disc_id: str, artist: str, album: str, total: Any) -> Path:
         """Build safe cache file path keyed by disc_id (or artist/album hash)."""
         if disc_id:
             safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
