@@ -348,6 +348,18 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.physical_disc = "audio"
             self.assertEqual(daemon.resolve_screen_mode(), "loading")
 
+    def test_adaptive_frame_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(Path(tmp), self)
+            now = time.monotonic()
+            daemon._has_active_scroll = False
+            daemon.disc_welcome_until = 0.0
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.200)
+            daemon._has_active_scroll = True
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.066)
+            daemon.skip_anim_until = now + 0.5
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), cdp.LOOP_SLEEP_SEC)
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:

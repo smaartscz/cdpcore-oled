@@ -87,6 +87,17 @@ SCROLL_SEPARATOR = "   •   "
 TITLE_SCROLL_SPEED = 30.0  # 1 px/frame at 30 Hz
 ARTIST_SCROLL_SPEED = 15.0  # 0.5 px/frame at 30 Hz
 
+_SCROLL_CACHE_MAX = 16
+_SCROLL_CACHE: dict[tuple[str, int, int], tuple[int, int, int, Image.Image | None]] = {}
+
+_ROW_MASK_LUT: tuple[tuple[tuple[int, ...], ...], ...] = tuple(
+    tuple(
+        tuple((1 << r) if (b & (0x80 >> bit)) else 0 for bit in range(8))
+        for b in range(256)
+    )
+    for r in range(8)
+)
+
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 
 INACTIVE_STATES = frozenset({
@@ -388,30 +399,49 @@ def draw_scrolling_text(
     font: ImageFont.ImageFont,
     elapsed_in_text: float,
     speed_px_s: float,
-) -> None:
-    """Draw text clipped to max_width, scrolling smoothly if it overflows."""
-    if not text or max_width <= 0:
-        return
-    tw, th = text_size(draw, text, font)
-    line_h = max(14, th + 4)
-    if tw <= max_width:
-        draw.text((x, y), text, font=font, fill="white")
-        return
+) -> bool:
+    """Draw text clipped to max_width, scrolling smoothly if it overflows.
 
-    full_loop_text = text + SCROLL_SEPARATOR
-    loop_w, _ = text_size(draw, full_loop_text, font)
+    Returns True when the text overflows and is actively scrolling.
+    """
+    if not text or max_width <= 0:
+        return False
+
+    cache_key = (text, id(font), max_width)
+    cached = _SCROLL_CACHE.get(cache_key)
+    if cached is None:
+        tw, th = text_size(draw, text, font)
+        line_h = max(14, th + 4)
+        if tw <= max_width:
+            loop_w = 0
+            strip: Image.Image | None = None
+        else:
+            full_loop_text = text + SCROLL_SEPARATOR
+            loop_w, _ = text_size(draw, full_loop_text, font)
+            strip = Image.new("1", (loop_w + max_width, line_h), 0)
+            strip_draw = ImageDraw.Draw(strip)
+            strip_draw.text((0, 0), full_loop_text, font=font, fill=1)
+            strip_draw.text((loop_w, 0), text, font=font, fill=1)
+        if len(_SCROLL_CACHE) >= _SCROLL_CACHE_MAX:
+            _SCROLL_CACHE.clear()
+        cached = (tw, line_h, loop_w, strip)
+        _SCROLL_CACHE[cache_key] = cached
+
+    tw, line_h, loop_w, strip = cached
+    if tw <= max_width or strip is None:
+        draw.text((x, y), text, font=font, fill="white")
+        return False
+
     if elapsed_in_text <= SCROLL_PAUSE_SEC:
         offset = 0
+        actively_scrolling = False
     else:
         scroll_time = elapsed_in_text - SCROLL_PAUSE_SEC
         offset = int(scroll_time * speed_px_s) % max(1, loop_w)
+        actively_scrolling = True
 
-    # Render onto an offscreen 1-bit mask so text never bleeds outside max_width
-    mask = Image.new("1", (max_width, line_h), 0)
-    mask_draw = ImageDraw.Draw(mask)
-    mask_draw.text((-offset, 0), full_loop_text, font=font, fill=1)
-    mask_draw.text((-offset + loop_w, 0), text, font=font, fill=1)
-    draw.bitmap((x, y), mask, fill="white")
+    draw.bitmap((x, y), strip.crop((offset, 0, offset + max_width, line_h)), fill="white")
+    return actively_scrolling
 
 
 def process_cover_bytes(content: bytes) -> Image.Image | None:
@@ -742,6 +772,9 @@ class OledDaemon:
         self.orbit_start = time.monotonic()
         self.last_scroll_key: tuple[str, str] = ("", "")
         self.scroll_start = time.monotonic()
+        self._has_active_scroll = False
+        self._night_window_cache_until = 0.0
+        self._night_window_cached = False
 
         self.empty_saver_pos = (24, 24)
         self.last_empty_move = 0.0
@@ -1186,9 +1219,15 @@ class OledDaemon:
         if new_int != cur_int:
             self.device.contrast(new_int)
 
-    def _active_contrast(self) -> int:
+    def _active_contrast(self, now: float | None = None) -> int:
         """Return base contrast respecting the optional night schedule window."""
-        if self.night_schedule_enabled and is_in_night_window(datetime.now(), self.night_start, self.night_end):
+        if not self.night_schedule_enabled:
+            return self.contrast_normal
+        ts = time.monotonic() if now is None else now
+        if ts >= self._night_window_cache_until:
+            self._night_window_cache_until = ts + 5.0
+            self._night_window_cached = is_in_night_window(datetime.now(), self.night_start, self.night_end)
+        if self._night_window_cached:
             return min(self.contrast_normal, self.night_contrast)
         return self.contrast_normal
 
@@ -1210,7 +1249,7 @@ class OledDaemon:
                 self.is_asleep = True
             return
 
-        base_contrast = self._active_contrast()
+        base_contrast = self._active_contrast(now)
 
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
@@ -1296,6 +1335,7 @@ class OledDaemon:
 
         frame = Image.new("1", (WIDTH, HEIGHT), 0)
         draw = ImageDraw.Draw(frame)
+        self._has_active_scroll = False
         self._draw_frame(draw, now, mode)
         with self._preview_lock:
             self._last_frame_image = frame
@@ -1319,14 +1359,20 @@ class OledDaemon:
 
             page_buf = bytearray(WIDTH)
             for col_byte in range(row_bytes):
-                rows = [page_raw[r * row_bytes + col_byte] for r in range(8)]
+                b0, b1, b2, b3, b4, b5, b6, b7 = page_raw[col_byte::row_bytes]
+                l0 = _ROW_MASK_LUT[0][b0]
+                l1 = _ROW_MASK_LUT[1][b1]
+                l2 = _ROW_MASK_LUT[2][b2]
+                l3 = _ROW_MASK_LUT[3][b3]
+                l4 = _ROW_MASK_LUT[4][b4]
+                l5 = _ROW_MASK_LUT[5][b5]
+                l6 = _ROW_MASK_LUT[6][b6]
+                l7 = _ROW_MASK_LUT[7][b7]
+                base = col_byte * 8
                 for bit in range(8):
-                    mask = 0x80 >> bit
-                    val = 0
-                    for r in range(8):
-                        if rows[r] & mask:
-                            val |= 1 << r
-                    page_buf[col_byte * 8 + bit] = val
+                    page_buf[base + bit] = (
+                        l0[bit] | l1[bit] | l2[bit] | l3[bit] | l4[bit] | l5[bit] | l6[bit] | l7[bit]
+                    )
 
             page_bytes = bytes(page_buf)
             if use_rdwr:
@@ -1575,7 +1621,7 @@ class OledDaemon:
             welcome_elapsed = now - self.disc_welcome_start
             # Start scrolling almost immediately so long album/artist names are readable within 4.5s
             fast_scroll = welcome_elapsed + 1.2
-            draw_scrolling_text(
+            self._has_active_scroll = draw_scrolling_text(
                 draw,
                 album or artist or "Audio CD",
                 rx,
@@ -1584,9 +1630,9 @@ class OledDaemon:
                 self.font_11_bold,
                 fast_scroll,
                 TITLE_SCROLL_SPEED,
-            )
+            ) or self._has_active_scroll
             if album and artist and artist != album:
-                draw_scrolling_text(
+                self._has_active_scroll = draw_scrolling_text(
                     draw,
                     artist,
                     rx,
@@ -1595,7 +1641,7 @@ class OledDaemon:
                     self.font_10,
                     fast_scroll,
                     ARTIST_SCROLL_SPEED,
-                )
+                ) or self._has_active_scroll
             if total:
                 draw.text((rx, y0 + 31), format_track_count_cs(int(total)), font=self.font_10, fill="white")
             rem_ratio = max(0.0, min(1.0, (self.disc_welcome_until - now) / max(0.1, self.disc_welcome_sec)))
@@ -1627,7 +1673,7 @@ class OledDaemon:
         draw.text((WIDTH - rw - 1, y0 + 1), top_right, font=self.font_10, fill="white")
 
         # Right Row 2 (y0 + 13): Track title
-        draw_scrolling_text(
+        self._has_active_scroll = draw_scrolling_text(
             draw,
             title,
             rx,
@@ -1636,11 +1682,11 @@ class OledDaemon:
             self.font_11_bold,
             scroll_elapsed,
             TITLE_SCROLL_SPEED,
-        )
+        ) or self._has_active_scroll
 
         # Right Row 3 (y0 + 27): C2 warning or artist/album
         if c2_errors > 0:
-            draw_scrolling_text(
+            self._has_active_scroll = draw_scrolling_text(
                 draw,
                 f"! C2: {c2_errors}",
                 rx,
@@ -1649,9 +1695,9 @@ class OledDaemon:
                 self.font_10,
                 scroll_elapsed,
                 ARTIST_SCROLL_SPEED,
-            )
+            ) or self._has_active_scroll
         else:
-            draw_scrolling_text(
+            self._has_active_scroll = draw_scrolling_text(
                 draw,
                 artist,
                 rx,
@@ -1660,7 +1706,7 @@ class OledDaemon:
                 self.font_10,
                 scroll_elapsed,
                 ARTIST_SCROLL_SPEED,
-            )
+            ) or self._has_active_scroll
 
         # Right Row 4 (y0 + 38): Total duration
         if mode not in ("stopped", "loaded") and duration > 0:
@@ -1686,6 +1732,24 @@ class OledDaemon:
             if fill_x > bar_x0:
                 draw.rectangle((bar_x0, bar_y - 1, fill_x, bar_y + 1), fill="white")
 
+    def _target_frame_interval(self, now: float, mode: str) -> float:
+        """Choose adaptive loop interval to keep animations smooth and static screens low-CPU."""
+        if (
+            now < self.skip_anim_until
+            or now < self.volume_overlay_until
+            or mode == "inserting"
+            or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
+        ):
+            return LOOP_SLEEP_SEC
+        if (
+            mode in ("loading", "paused", "connecting")
+            or now < self.disc_welcome_until
+            or self._has_active_scroll
+            or bool(self.status_data.get("buffering", False))
+        ):
+            return 0.066
+        return 0.200
+
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self.request_shutdown)
         signal.signal(signal.SIGINT, self.request_shutdown)
@@ -1707,7 +1771,7 @@ class OledDaemon:
             self.render(now, mode)
 
             elapsed = time.monotonic() - now
-            sleep_for = LOOP_SLEEP_SEC - elapsed
+            sleep_for = self._target_frame_interval(now, mode) - elapsed
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
