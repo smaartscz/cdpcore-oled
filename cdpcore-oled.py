@@ -56,6 +56,7 @@ CDS_AUDIO = 100
 COVER_BOX_SIZE = 38
 COVER_IMG_SIZE = 36
 COVER_TIMEOUT_SEC = 4.0
+VOLUME_OVERLAY_SEC = 3.0
 
 # Scrolling text constants
 SCROLL_PAUSE_SEC = 1.5
@@ -497,6 +498,10 @@ class OledDaemon:
         self.cover_bitmap: Image.Image | None = None
         self.cover_fetching_key: tuple[Any, ...] | None = None
 
+        self.last_volume: int | None = None
+        self.last_muted: bool | None = None
+        self.volume_overlay_until = 0.0
+
     def ensure_cover_for_album(
         self,
         key: tuple[Any, ...],
@@ -542,6 +547,17 @@ class OledDaemon:
             if isinstance(data, dict):
                 self.status_data = data
                 self.api_ok = True
+                raw_vol = data.get("volume")
+                if raw_vol is not None:
+                    vol = max(0, min(100, int(round(float(raw_vol)))))
+                    muted = bool(data.get("muted", False))
+                    if self.last_volume is None:
+                        self.last_volume = vol
+                        self.last_muted = muted
+                    elif vol != self.last_volume or muted != self.last_muted:
+                        self.last_volume = vol
+                        self.last_muted = muted
+                        self.volume_overlay_until = now + VOLUME_OVERLAY_SEC
             else:
                 self.api_ok = False
         except (requests.RequestException, ValueError):
@@ -607,6 +623,8 @@ class OledDaemon:
             track,
             pos if mode in ("paused", "stopped", "loaded") else None,
             err if mode == "error" else None,
+            self.last_volume,
+            self.last_muted,
         )
 
         if sig != self.last_idle_signature:
@@ -653,6 +671,31 @@ class OledDaemon:
 
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
+
+        if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
+            vol = self.last_volume if self.last_volume is not None else 0
+            muted = bool(self.last_muted)
+            label = "ZTLUMENO" if muted else "HLASITOST"
+            value_text = "MUTE" if muted else f"{vol} %"
+            with canvas(self.device) as draw:
+                draw.rounded_rectangle(
+                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                    radius=4,
+                    outline="white",
+                    fill="black",
+                )
+                draw_centered_text(draw, label, y0 + 6, self.font_10, WIDTH // 2 + ox)
+                draw_centered_text(draw, value_text, y0 + 18, self.font_22, WIDTH // 2 + ox)
+                bar_x0 = 14 + ox
+                bar_x1 = WIDTH - 15
+                bar_y0 = y0 + 44
+                bar_y1 = y0 + 49
+                draw.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline="white", fill="black")
+                if not muted and vol > 0:
+                    fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * (vol / 100.0)))
+                    if fill_x > bar_x0:
+                        draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
+            return
 
         if mode == "connecting":
             with canvas(self.device) as draw:
