@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 from luma.core.interface.serial import i2c
 from luma.core.render import canvas
 from luma.oled.device import sh1106
@@ -258,12 +258,26 @@ def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
         resp.raise_for_status()
         with Image.open(BytesIO(resp.content)) as img:
             gray = img.convert("L")
-            gray = ImageOps.autocontrast(gray, cutoff=2)
-            resized = gray.resize(
+            gray = ImageOps.fit(
+                gray,
                 (COVER_IMG_SIZE, COVER_IMG_SIZE),
-                Image.Resampling.LANCZOS,
+                method=Image.Resampling.LANCZOS,
             )
-            return resized.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+            # Auto-invert bright white-background covers so OLED stays mostly black
+            w, h = gray.size
+            corners = [
+                gray.getpixel((0, 0)),
+                gray.getpixel((w - 1, 0)),
+                gray.getpixel((0, h - 1)),
+                gray.getpixel((w - 1, h - 1)),
+            ]
+            if sum(corners) / 4.0 > 195:
+                gray = ImageOps.invert(gray)
+            # Suppress subtle background grain near black before dithering
+            gray = gray.point(lambda p: 0 if p < 32 else p)
+            gray = ImageEnhance.Contrast(gray).enhance(1.3)
+            gray = ImageEnhance.Sharpness(gray).enhance(1.4)
+            return gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
     except Exception:
         return None
 
