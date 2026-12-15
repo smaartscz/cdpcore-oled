@@ -585,6 +585,10 @@ class OledDaemon:
             1,
             min(255, int(os.environ.get("OLED_CONTRAST", str(DEFAULT_CONTRAST_NORMAL)))),
         )
+        self.playback_dim_sec = max(
+            0.0,
+            float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
+        )
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
@@ -625,6 +629,7 @@ class OledDaemon:
         self.last_idle_signature: tuple[Any, ...] | None = None
         self.is_dimmed = False
         self.is_asleep = False
+        self.manual_display_off = False
         self._current_contrast = float(self.contrast_normal)
         self._target_contrast = self.contrast_normal
         self._last_contrast_step = time.monotonic()
@@ -679,6 +684,11 @@ class OledDaemon:
                     self._target_contrast = self.contrast_normal
             except ValueError:
                 pass
+        if "OLED_PLAYBACK_DIM_SEC" in cfg:
+            try:
+                self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
+            except ValueError:
+                pass
         if "DISCOGS_TOKEN" in cfg:
             self.discogs_token = cfg["DISCOGS_TOKEN"].strip()
         if "CD_DEVICE" in cfg and cfg["CD_DEVICE"].strip():
@@ -694,7 +704,14 @@ class OledDaemon:
         """Translate mapped IR remote action into CDPcore API request."""
         self.last_playback_activity = time.monotonic()
         if action == "power":
-            self.shutdown_requested = True
+            self.manual_display_off = not self.manual_display_off
+            if self.manual_display_off:
+                self._last_pages = [None] * 8
+                self.device.clear()
+                self.device.hide()
+                self.is_asleep = True
+            else:
+                self._wake_display()
             return
         if action in ("next", "prev"):
             now = time.monotonic()
@@ -916,7 +933,15 @@ class OledDaemon:
         self._target_contrast = self.contrast_normal
 
     def update_idle_management(self, now: float, mode: str) -> None:
-        """Handle smooth dim, playback night dim (15s), and sleep timeouts."""
+        """Handle manual standby, smooth dim, playback night dim, and sleep timeouts."""
+        if self.manual_display_off:
+            if not self.is_asleep:
+                self._last_pages = [None] * 8
+                self.device.clear()
+                self.device.hide()
+                self.is_asleep = True
+            return
+
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
                 self._wake_display()
@@ -924,8 +949,13 @@ class OledDaemon:
             if track != self._last_playback_track:
                 self._last_playback_track = track
                 self.last_playback_activity = now
-            if mode == "playing" and now >= self.volume_overlay_until and now >= self.skip_anim_until:
-                if now - self.last_playback_activity >= PLAYBACK_DIM_TIMEOUT_SEC:
+            if (
+                self.playback_dim_sec > 0
+                and mode == "playing"
+                and now >= self.volume_overlay_until
+                and now >= self.skip_anim_until
+            ):
+                if now - self.last_playback_activity >= self.playback_dim_sec:
                     self._target_contrast = max(20, int(round(self.contrast_normal * 0.55)))
                     self.is_dimmed = True
                 else:
