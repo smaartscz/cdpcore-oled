@@ -744,6 +744,8 @@ class OledDaemon:
         )
         raw_time_mode = os.environ.get("OLED_TIME_MODE", "elapsed").strip().lower()
         self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
+        raw_render_mode = os.environ.get("OLED_RENDER_MODE", "quality").strip().lower()
+        self.render_mode = "performance" if raw_render_mode == "performance" else "quality"
         self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
         self.night_start = os.environ.get("OLED_NIGHT_START", "22:00").strip()
         self.night_end = os.environ.get("OLED_NIGHT_END", "07:00").strip()
@@ -959,6 +961,9 @@ class OledDaemon:
         if "OLED_TIME_MODE" in cfg:
             raw_time_mode = str(cfg["OLED_TIME_MODE"]).strip().lower()
             self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
+        if "OLED_RENDER_MODE" in cfg:
+            raw_render_mode = str(cfg["OLED_RENDER_MODE"]).strip().lower()
+            self.render_mode = "performance" if raw_render_mode == "performance" else "quality"
         if "OLED_NIGHT_SCHEDULE_ENABLED" in cfg:
             self.night_schedule_enabled = str(cfg["OLED_NIGHT_SCHEDULE_ENABLED"]).strip().lower() in ("1", "true", "yes")
             self._night_window_cache_until = 0.0
@@ -1778,21 +1783,21 @@ class OledDaemon:
                 draw.rectangle((bar_x0, bar_y - 1, fill_x, bar_y + 1), fill="white")
 
     def _target_frame_interval(self, now: float, mode: str) -> float:
-        """Choose adaptive loop interval to keep animations smooth and static screens low-CPU."""
+        """Choose adaptive loop interval according to Quality/Performance mode."""
         if (
             now < self.skip_anim_until
             or now < self.volume_overlay_until
-            or mode == "inserting"
-            or self._has_active_scroll
+            or mode in ("inserting", "paused")
             or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
         ):
             return LOOP_SLEEP_SEC
         if (
-            mode in ("loading", "paused", "connecting")
+            self._has_active_scroll
+            or mode in ("loading", "connecting")
             or now < self.disc_welcome_until
             or bool(self.status_data.get("buffering", False))
         ):
-            return 0.066
+            return 0.083 if self.render_mode == "performance" else LOOP_SLEEP_SEC
         return 0.200
 
     def run(self) -> int:
