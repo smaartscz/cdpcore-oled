@@ -1,4 +1,3 @@
-cat << 'EOF' > /opt/cdpcore-oled/update.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -43,5 +42,3 @@ systemctl restart cdpcore-oled.service
 
 echo "==> Aktualizace dokončena ($(git -C "${INSTALL_DIR}" rev-parse --abbrev-ref HEAD) @ $(git -C "${INSTALL_DIR}" log -n 1 --oneline))."
 systemctl status cdpcore-oled.service --no-pager || true
-EOF
-chmod +x /opt/cdpcore-oled/update.sh && /opt/cdpcore-oled/update.sh feat/playback-album-art
