@@ -804,7 +804,7 @@ HTML_PAGE = r"""<!doctype html>
         const driveHtml = pillHtml(`${drive.device || '/dev/sr0'}: ${drive.present ? 'připojena' : 'nenalezena'}`, !!drive.present);
         const i2c = d.i2c || {};
         const i2cText = i2c.freq_hz ? `i2c-${i2c.port} (${Math.round(i2c.freq_hz / 1000)} kHz)` : `i2c-${i2c.port ?? '?'} (výchozí / 100 kHz)`;
-        const devs = (d.input_devices || []).map(x => `${x.name || x.path}`).join(', ') || 'žádné';
+        const devs = (d.input_devices || []).map(([path, name]) => `${name || path} (${path})`).join(', ') || 'žádné';
         const tempText = (d.soc_temp_c !== null && d.soc_temp_c !== undefined) ? `${d.soc_temp_c} °C` : '—';
         box.innerHTML = [
           `<span class="diag-label">Služby</span><span>${svcHtml || '—'}</span>`,
