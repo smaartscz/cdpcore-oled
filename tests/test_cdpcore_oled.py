@@ -306,11 +306,12 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             )
             daemon.api_ok = True
             daemon.status_data = {"state": "playing", "track_number": 1}
+            now = time.monotonic()
             with patch.object(cdp, "is_in_night_window", return_value=True):
-                daemon.update_idle_management(time.monotonic(), "playing")
+                daemon.update_idle_management(now, "playing")
                 self.assertEqual(daemon._target_contrast, 12)
             with patch.object(cdp, "is_in_night_window", return_value=False):
-                daemon.update_idle_management(time.monotonic(), "playing")
+                daemon.update_idle_management(now + 6.0, "playing")
                 self.assertEqual(daemon._target_contrast, 80)
 
     def test_drive_disconnected_detection_and_render(self) -> None:
@@ -347,6 +348,21 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
             daemon.physical_disc = "audio"
             self.assertEqual(daemon.resolve_screen_mode(), "loading")
+
+    def test_adaptive_frame_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(Path(tmp), self)
+            now = time.monotonic()
+            daemon._has_active_scroll = False
+            daemon.disc_welcome_until = 0.0
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.200)
+            daemon._has_active_scroll = True
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), cdp.LOOP_SLEEP_SEC)
+            daemon.apply_runtime_config({"OLED_RENDER_MODE": "performance"})
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.050)
+            self.assertEqual(daemon._target_frame_interval(now, "paused"), 0.050)
+            daemon.skip_anim_until = now + 0.5
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.050)
 
 
 class TestIrControlAndWebUi(unittest.TestCase):
