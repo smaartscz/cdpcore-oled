@@ -1622,18 +1622,23 @@ class OledDaemon:
 
         if mode == "paused":
             cx = WIDTH // 2 + ox
-            pulse = int(round(2.0 * math.sin(now * 3.5)))
-            bob = int(round(1.0 * math.cos(now * 3.5)))
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
                 radius=4,
                 outline="white",
                 fill="black",
             )
-            # Animated pulsing pause icon
-            draw.rectangle((cx - 10 - pulse, y0 + 10 + bob, cx - 4 - pulse, y0 + 28 + bob), fill="white")
-            draw.rectangle((cx + 4 + pulse, y0 + 10 + bob, cx + 10 + pulse, y0 + 28 + bob), fill="white")
-            draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
+            # Crisp pause bars + constant-speed sliding indicator underneath
+            draw.rectangle((cx - 9, y0 + 8, cx - 3, y0 + 24), fill="white")
+            draw.rectangle((cx + 3, y0 + 8, cx + 9, y0 + 24), fill="white")
+            draw_centered_text(draw, "POZASTAVENO", y0 + 29, self.font_11_bold, cx)
+            track_w = 46
+            bar_w = 12
+            travel = track_w - bar_w
+            pos = int(round(abs(((now * 28.0) % (travel * 2)) - travel)))
+            bx0 = cx - track_w // 2
+            draw.line((bx0, y0 + 46, bx0 + track_w, y0 + 46), fill="white")
+            draw.rectangle((bx0 + pos, y0 + 45, bx0 + pos + bar_w, y0 + 47), fill="white")
             return
 
         cover_key = (disc_id, artist, album, total)
