@@ -306,24 +306,53 @@ def fetch_cover_from_url(url: str) -> Image.Image | None:
         return None
 
 
+def _norm_text(value: str) -> str:
+    """Normalize text for case-insensitive album/artist matching."""
+    cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in value.casefold())
+    return " ".join(cleaned.split())
+
+
 def search_online_cover(artist: str, album: str) -> Image.Image | None:
-    """Search iTunes public API for a usable 1-bit album cover."""
+    """Search iTunes public API for a usable 1-bit album cover matching album name."""
     query = " ".join(part.strip() for part in (artist, album) if part and part.strip())
     if not query:
         return None
+    norm_artist = _norm_text(artist)
+    norm_album = _norm_text(album)
     try:
         resp = requests.get(
             "https://itunes.apple.com/search",
-            params={"term": query, "entity": "album", "limit": 3},
+            params={"term": query, "entity": "album", "limit": 10},
             timeout=COVER_TIMEOUT_SEC,
             headers={"User-Agent": "cdpcore-oled/1.0"},
         )
         resp.raise_for_status()
         results = resp.json().get("results") or []
+
+        scored: list[tuple[int, str]] = []
         for item in results:
             art_url = item.get("artworkUrl100") or item.get("artworkUrl60")
             if not art_url:
                 continue
+            item_album = _norm_text(str(item.get("collectionName") or ""))
+            item_artist = _norm_text(str(item.get("artistName") or ""))
+
+            if norm_album:
+                if item_album == norm_album:
+                    score = 2
+                elif norm_album in item_album or item_album in norm_album:
+                    score = 1
+                else:
+                    continue
+            else:
+                score = 0
+
+            if norm_artist and (norm_artist in item_artist or item_artist in norm_artist):
+                score += 2
+            scored.append((score, art_url))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        for _score, art_url in scored:
             bmp = fetch_cover_from_url(art_url)
             if bmp is not None:
                 return bmp
