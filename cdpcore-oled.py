@@ -56,6 +56,7 @@ CDS_AUDIO = 100
 COVER_BOX_SIZE = 38
 COVER_IMG_SIZE = 36
 COVER_TIMEOUT_SEC = 4.0
+VOLUME_OVERLAY_SEC = 3.0
 
 # Scrolling text constants
 SCROLL_PAUSE_SEC = 1.5
@@ -214,6 +215,32 @@ def draw_state_icon(draw: ImageDraw.ImageDraw, state: str, x: int, y: int) -> in
     # stopped / loaded
     draw.rectangle((x, y + 1, x + 7, y + 8), fill="white")
     return 8
+
+
+def draw_speaker_icon(draw: ImageDraw.ImageDraw, x: int, y: int, muted: bool) -> int:
+    """Draw a 13x11 speaker icon (with X when muted) and return its width."""
+    draw.rectangle((x, y + 3, x + 2, y + 7), fill="white")
+    draw.polygon([(x + 2, y + 3), (x + 6, y), (x + 6, y + 10), (x + 2, y + 7)], fill="white")
+    if muted:
+        draw.line((x + 8, y + 2, x + 12, y + 8), fill="white", width=1)
+        draw.line((x + 8, y + 8, x + 12, y + 2), fill="white", width=1)
+    else:
+        draw.line((x + 8, y + 3, x + 8, y + 7), fill="white", width=1)
+        draw.line((x + 10, y + 1, x + 10, y + 9), fill="white", width=1)
+    return 13
+
+
+def draw_large_muted_speaker(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a large 24x20 crossed-out speaker icon centered at (cx, cy)."""
+    x0 = cx - 12
+    y0 = cy - 10
+    draw.rectangle((x0, y0 + 6, x0 + 5, y0 + 14), fill="white")
+    draw.polygon(
+        [(x0 + 5, y0 + 6), (x0 + 13, y0), (x0 + 13, y0 + 20), (x0 + 5, y0 + 14)],
+        fill="white",
+    )
+    draw.line((x0 + 16, y0 + 5, x0 + 24, y0 + 15), fill="white", width=2)
+    draw.line((x0 + 16, y0 + 15, x0 + 24, y0 + 5), fill="white", width=2)
 
 
 def draw_scrolling_text(
@@ -497,6 +524,10 @@ class OledDaemon:
         self.cover_bitmap: Image.Image | None = None
         self.cover_fetching_key: tuple[Any, ...] | None = None
 
+        self.last_volume: int | None = None
+        self.last_muted: bool | None = None
+        self.volume_overlay_until = 0.0
+
     def ensure_cover_for_album(
         self,
         key: tuple[Any, ...],
@@ -542,6 +573,17 @@ class OledDaemon:
             if isinstance(data, dict):
                 self.status_data = data
                 self.api_ok = True
+                raw_vol = data.get("volume")
+                if raw_vol is not None:
+                    vol = max(0, min(100, int(round(float(raw_vol)))))
+                    muted = bool(data.get("muted", False))
+                    if self.last_volume is None:
+                        self.last_volume = vol
+                        self.last_muted = muted
+                    elif vol != self.last_volume or muted != self.last_muted:
+                        self.last_volume = vol
+                        self.last_muted = muted
+                        self.volume_overlay_until = now + VOLUME_OVERLAY_SEC
             else:
                 self.api_ok = False
         except (requests.RequestException, ValueError):
@@ -607,6 +649,8 @@ class OledDaemon:
             track,
             pos if mode in ("paused", "stopped", "loaded") else None,
             err if mode == "error" else None,
+            self.last_volume,
+            self.last_muted,
         )
 
         if sig != self.last_idle_signature:
@@ -653,6 +697,40 @@ class OledDaemon:
 
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
+
+        if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
+            vol = self.last_volume if self.last_volume is not None else 0
+            muted = bool(self.last_muted)
+            with canvas(self.device) as draw:
+                draw.rounded_rectangle(
+                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                    radius=4,
+                    outline="white",
+                    fill="black",
+                )
+                if muted:
+                    draw_large_muted_speaker(draw, WIDTH // 2 + ox, y0 + 21)
+                    draw_centered_text(draw, "ZTLUMENO", y0 + 38, self.font_10, WIDTH // 2 + ox)
+                else:
+                    label = "HLASITOST"
+                    lw, _ = text_size(draw, label, self.font_11_bold)
+                    icon_w = 13
+                    gap = 4
+                    total_w = icon_w + gap + lw
+                    start_x = WIDTH // 2 + ox - total_w // 2
+                    draw_speaker_icon(draw, start_x, y0 + 5, vol == 0)
+                    draw.text((start_x + icon_w + gap, y0 + 5), label, font=self.font_11_bold, fill="white")
+                    draw_centered_text(draw, f"{vol} %", y0 + 18, self.font_22, WIDTH // 2 + ox)
+                    bar_x0 = 14 + ox
+                    bar_x1 = WIDTH - 15
+                    bar_y0 = y0 + 44
+                    bar_y1 = y0 + 49
+                    draw.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline="white", fill="black")
+                    if vol > 0:
+                        fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * (vol / 100.0)))
+                        if fill_x > bar_x0:
+                            draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
+            return
 
         if mode == "connecting":
             with canvas(self.device) as draw:
