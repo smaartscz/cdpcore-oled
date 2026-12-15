@@ -38,7 +38,7 @@ WIDTH = 128
 HEIGHT = 64
 Y_OFF = 4
 LOOP_SLEEP_SEC = 0.033  # ~30 Hz
-API_POLL_INTERVAL_SEC = 0.5
+API_POLL_INTERVAL_SEC = 0.2
 API_TIMEOUT_SEC = 1.2
 DISC_POLL_INTERVAL_SEC = 1.5
 
@@ -670,8 +670,14 @@ class OledDaemon:
         elif action in ("volume_up", "volume_down"):
             cur = self.last_volume if self.last_volume is not None else 50
             delta = 5 if action == "volume_up" else -5
+            new_vol = max(0, min(100, cur + delta))
+            self.last_volume = new_vol
+            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
             endpoint = "volume"
-            payload = {"volume": max(0, min(100, cur + delta))}
+            payload = {"volume": new_vol}
+        elif action == "mute":
+            self.last_muted = not bool(self.last_muted)
+            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
 
         try:
             requests.post(
