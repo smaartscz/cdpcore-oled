@@ -923,7 +923,7 @@ class OledDaemon:
                 atomic_write_json(self.runtime_dir / "status.json", self.get_web_status())
             except OSError:
                 pass
-        if preview_dirty and (now - self._last_preview_write >= 1.0):
+        if preview_dirty and (now - self._last_preview_write >= (2.5 if self.render_mode == "performance" else 1.0)):
             self._last_preview_write = now
             try:
                 atomic_write_bytes(self.runtime_dir / "preview.png", self.get_preview_png())
@@ -1622,17 +1622,17 @@ class OledDaemon:
 
         if mode == "paused":
             cx = WIDTH // 2 + ox
-            pulse = int(round(2.0 * math.sin(now * 3.5)))
-            bob = int(round(1.0 * math.cos(now * 3.5)))
+            pulse = int(round(3.0 * math.sin(now * 3.5)))
+            bob = int(round(2.5 * math.cos(now * 3.5)))
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
                 radius=4,
                 outline="white",
                 fill="black",
             )
-            # Original pulsing + bobbing pause icon at full 30Hz
-            draw.rectangle((cx - 10 - pulse, y0 + 10 + bob, cx - 4 - pulse, y0 + 28 + bob), fill="white")
-            draw.rectangle((cx + 4 + pulse, y0 + 10 + bob, cx + 10 + pulse, y0 + 28 + bob), fill="white")
+            # Smooth pulsing + bobbing pause icon
+            draw.rectangle((cx - 10 - pulse, y0 + 11 + bob, cx - 4 - pulse, y0 + 27 + bob), fill="white")
+            draw.rectangle((cx + 4 + pulse, y0 + 11 + bob, cx + 10 + pulse, y0 + 27 + bob), fill="white")
             draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
             return
 
@@ -1723,6 +1723,8 @@ class OledDaemon:
         draw_cached_text(draw, WIDTH - rw - 1, y0 + 1, top_right, self.font_10)
 
         # Right Row 2 (y0 + 13): Track title
+        title_speed = 20.0 if self.render_mode == "performance" else TITLE_SCROLL_SPEED
+        artist_speed = 10.0 if self.render_mode == "performance" else ARTIST_SCROLL_SPEED
         self._has_active_scroll = draw_scrolling_text(
             draw,
             title,
@@ -1731,7 +1733,7 @@ class OledDaemon:
             max_w,
             self.font_11_bold,
             scroll_elapsed,
-            TITLE_SCROLL_SPEED,
+            title_speed,
         ) or self._has_active_scroll
 
         # Right Row 3 (y0 + 27): C2 warning or artist/album
@@ -1744,7 +1746,7 @@ class OledDaemon:
                 max_w,
                 self.font_10,
                 scroll_elapsed,
-                ARTIST_SCROLL_SPEED,
+                artist_speed,
             ) or self._has_active_scroll
         else:
             self._has_active_scroll = draw_scrolling_text(
@@ -1755,7 +1757,7 @@ class OledDaemon:
                 max_w,
                 self.font_10,
                 scroll_elapsed,
-                ARTIST_SCROLL_SPEED,
+                artist_speed,
             ) or self._has_active_scroll
 
         # Right Row 4 (y0 + 38): Total duration
@@ -1784,21 +1786,22 @@ class OledDaemon:
 
     def _target_frame_interval(self, now: float, mode: str) -> float:
         """Choose adaptive loop interval according to Quality/Performance mode."""
+        is_perf = self.render_mode == "performance"
         if (
             now < self.skip_anim_until
             or now < self.volume_overlay_until
             or mode in ("inserting", "paused")
             or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
         ):
-            return LOOP_SLEEP_SEC
+            return 0.050 if is_perf else LOOP_SLEEP_SEC
         if (
             self._has_active_scroll
             or mode in ("loading", "connecting")
             or now < self.disc_welcome_until
             or bool(self.status_data.get("buffering", False))
         ):
-            return 0.083 if self.render_mode == "performance" else LOOP_SLEEP_SEC
-        return 0.200
+            return 0.050 if is_perf else LOOP_SLEEP_SEC
+        return 0.250 if is_perf else 0.200
 
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self.request_shutdown)
