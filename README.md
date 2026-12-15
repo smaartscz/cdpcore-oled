@@ -7,7 +7,7 @@ Projekt je rozdělený do tří samostatných `systemd` služeb (plus jednorázo
 - **`cdpcore-oled-web.service` (`web_ui.py`)** – WebGUI nastavení, živý náhled displeje a učení IR ovladače na portu `8090`.
 - **`cdpcore-oled-boot.service` (`cdpcore-oled-boot.py`)** – bootovací splash screen.
 
-Služby spolu komunikují přes RAM adresář `/run/cdpcore-oled/` a lokální UDP IPC (`127.0.0.1:8091`, modul `runtime_ipc.py`).
+Služby spolu komunikují přes RAM adresář `/run/cdpcore-oled/` a lokální UDP IPC (`127.0.0.1:8091`, modul `runtime_ipc.py`). Podrobný technický popis architektury, API endpointů, ochrany displeje a IPC najdete v [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
