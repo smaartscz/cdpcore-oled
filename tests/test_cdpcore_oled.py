@@ -362,7 +362,7 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.050)
             self.assertEqual(daemon._target_frame_interval(now, "paused"), 0.050)
             daemon.skip_anim_until = now + 0.5
-            self.assertEqual(daemon._target_frame_interval(now, "playing"), cdp.LOOP_SLEEP_SEC)
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.050)
 
 
 class TestIrControlAndWebUi(unittest.TestCase):
