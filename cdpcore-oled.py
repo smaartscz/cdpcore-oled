@@ -62,7 +62,7 @@ CONNECT_ERROR_TIMEOUT_SEC = 20.0
 ORBIT_INTERVAL_SEC = 45.0
 ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
-DISC_WELCOME_SEC = 3.2
+DISC_WELCOME_SEC = 4.5
 
 # Linux CD-ROM ioctl constants (<linux/cdrom.h>)
 CDROM_DRIVE_STATUS = 0x5326
@@ -1510,19 +1510,16 @@ class OledDaemon:
 
         if now < self.disc_welcome_until:
             welcome_elapsed = now - self.disc_welcome_start
-            draw.text((rx, y0 + 1), "NOVÉ CD", font=self.font_10, fill="white")
-            if total:
-                cnt_label = format_track_count_cs(int(total))
-                cw, _ = text_size(draw, cnt_label, self.font_10)
-                draw.text((WIDTH - cw - 1, y0 + 1), cnt_label, font=self.font_10, fill="white")
+            # Start scrolling almost immediately so long album/artist names are readable within 4.5s
+            fast_scroll = welcome_elapsed + 1.2
             draw_scrolling_text(
                 draw,
                 album or artist or "Audio CD",
                 rx,
-                y0 + 14,
+                y0 + 2,
                 max_w,
                 self.font_11_bold,
-                welcome_elapsed,
+                fast_scroll,
                 TITLE_SCROLL_SPEED,
             )
             if album and artist and artist != album:
@@ -1530,12 +1527,14 @@ class OledDaemon:
                     draw,
                     artist,
                     rx,
-                    y0 + 30,
+                    y0 + 17,
                     max_w,
                     self.font_10,
-                    welcome_elapsed,
+                    fast_scroll,
                     ARTIST_SCROLL_SPEED,
                 )
+            if total:
+                draw.text((rx, y0 + 31), format_track_count_cs(int(total)), font=self.font_10, fill="white")
             rem_ratio = max(0.0, min(1.0, (self.disc_welcome_until - now) / DISC_WELCOME_SEC))
             bar_x0 = ox + 1
             bar_x1 = WIDTH - 2
