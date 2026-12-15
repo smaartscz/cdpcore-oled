@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import unicodedata
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,32 @@ def text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -
     """Return (width, height) of rendered text."""
     bbox = draw.textbbox((0, 0), text, font=font)
     return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
+def _parse_hhmm(value: str) -> int | None:
+    """Parse 'HH:MM' 24-hour clock string into minutes since midnight."""
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def is_in_night_window(now_dt: datetime, start_hhmm: str, end_hhmm: str) -> bool:
+    """Return True if now_dt falls inside [start_hhmm, end_hhmm) (supports midnight wrap)."""
+    start_m = _parse_hhmm(start_hhmm)
+    end_m = _parse_hhmm(end_hhmm)
+    if start_m is None or end_m is None or start_m == end_m:
+        return False
+    now_m = now_dt.hour * 60 + now_dt.minute
+    if start_m < end_m:
+        return start_m <= now_m < end_m
+    return now_m >= start_m or now_m < end_m
 
 
 def draw_centered_text(
@@ -620,6 +647,13 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
         )
+        self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
+        self.night_start = os.environ.get("OLED_NIGHT_START", "22:00").strip()
+        self.night_end = os.environ.get("OLED_NIGHT_END", "07:00").strip()
+        self.night_contrast = max(
+            1,
+            min(255, int(os.environ.get("OLED_NIGHT_CONTRAST", str(CONTRAST_DIM)))),
+        )
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
@@ -792,6 +826,17 @@ class OledDaemon:
         if "OLED_PLAYBACK_DIM_SEC" in cfg:
             try:
                 self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
+            except ValueError:
+                pass
+        if "OLED_NIGHT_SCHEDULE_ENABLED" in cfg:
+            self.night_schedule_enabled = str(cfg["OLED_NIGHT_SCHEDULE_ENABLED"]).strip().lower() in ("1", "true", "yes")
+        if "OLED_NIGHT_START" in cfg and _parse_hhmm(cfg["OLED_NIGHT_START"]) is not None:
+            self.night_start = cfg["OLED_NIGHT_START"].strip()
+        if "OLED_NIGHT_END" in cfg and _parse_hhmm(cfg["OLED_NIGHT_END"]) is not None:
+            self.night_end = cfg["OLED_NIGHT_END"].strip()
+        if "OLED_NIGHT_CONTRAST" in cfg:
+            try:
+                self.night_contrast = max(1, min(255, int(cfg["OLED_NIGHT_CONTRAST"])))
             except ValueError:
                 pass
         if "DISCOGS_TOKEN" in cfg:
@@ -1066,13 +1111,19 @@ class OledDaemon:
         if new_int != cur_int:
             self.device.contrast(new_int)
 
+    def _active_contrast(self) -> int:
+        """Return base contrast respecting the optional night schedule window."""
+        if self.night_schedule_enabled and is_in_night_window(datetime.now(), self.night_start, self.night_end):
+            return min(self.contrast_normal, self.night_contrast)
+        return self.contrast_normal
+
     def _wake_display(self) -> None:
         self._last_pages = [None] * 8
         self._current_contrast = 0.0
         self.device.contrast(0)
         self.device.show()
         self.is_asleep = False
-        self._target_contrast = self.contrast_normal
+        self._target_contrast = self._active_contrast()
 
     def update_idle_management(self, now: float, mode: str) -> None:
         """Handle manual standby, smooth dim, playback night dim, and sleep timeouts."""
@@ -1083,6 +1134,8 @@ class OledDaemon:
                 self.device.hide()
                 self.is_asleep = True
             return
+
+        base_contrast = self._active_contrast()
 
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
@@ -1098,13 +1151,13 @@ class OledDaemon:
                 and now >= self.skip_anim_until
             ):
                 if now - self.last_playback_activity >= self.playback_dim_sec:
-                    self._target_contrast = max(20, int(round(self.contrast_normal * 0.55)))
+                    self._target_contrast = min(base_contrast, max(20, int(round(self.contrast_normal * 0.55))))
                     self.is_dimmed = True
                 else:
-                    self._target_contrast = self.contrast_normal
+                    self._target_contrast = base_contrast
                     self.is_dimmed = False
             else:
-                self._target_contrast = self.contrast_normal
+                self._target_contrast = base_contrast
                 self.is_dimmed = False
             self.idle_since = None
             self.last_idle_signature = None
@@ -1128,7 +1181,7 @@ class OledDaemon:
             if self.is_asleep:
                 self._wake_display()
             else:
-                self._target_contrast = self.contrast_normal
+                self._target_contrast = base_contrast
                 self.is_dimmed = False
             return
 
@@ -1145,8 +1198,10 @@ class OledDaemon:
                 self.is_asleep = True
         elif idle_elapsed >= DIM_TIMEOUT_SEC:
             if not self.is_dimmed:
-                self._target_contrast = CONTRAST_DIM
+                self._target_contrast = min(base_contrast, CONTRAST_DIM)
                 self.is_dimmed = True
+        elif not self.is_dimmed:
+            self._target_contrast = base_contrast
 
     def current_orbit(self, now: float, mode: str) -> tuple[int, int]:
         """Return (ox, oy) pixel orbit offset for burn-in protection."""
