@@ -865,10 +865,11 @@ class OledDaemon:
             self._flush_dirty_pages(raw)
 
     def _flush_dirty_pages(self, raw: bytes) -> None:
-        """Send only changed 8-px pages (128 B each) in single I2C transactions."""
+        """Send only changed 8-px pages (128 B each) batched in one I2C ioctl."""
         bus = getattr(self.serial, "_bus", None)
         use_rdwr = i2c_msg is not None and bus is not None and hasattr(bus, "i2c_rdwr")
         row_bytes = WIDTH // 8  # 16 bytes per row in 1-bit Pillow buffer
+        msgs: list[Any] = []
 
         for page in range(8):
             page_buf = bytearray(WIDTH)
@@ -889,12 +890,14 @@ class OledDaemon:
             self._last_pages[page] = page_bytes
 
             if use_rdwr:
-                cmd_msg = i2c_msg.write(self.i2c_addr, bytes((0x00, 0xB0 + page, 0x02, 0x10)))
-                data_msg = i2c_msg.write(self.i2c_addr, b"\x40" + page_bytes)
-                bus.i2c_rdwr(cmd_msg, data_msg)
+                msgs.append(i2c_msg.write(self.i2c_addr, bytes((0x00, 0xB0 + page, 0x02, 0x10))))
+                msgs.append(i2c_msg.write(self.i2c_addr, b"\x40" + page_bytes))
             else:
                 self.device.command(0xB0 + page, 0x02, 0x10)
                 self.device.data(list(page_bytes))
+
+        if use_rdwr and msgs:
+            bus.i2c_rdwr(*msgs)
 
     def _draw_frame(self, draw: ImageDraw.ImageDraw, now: float, mode: str) -> None:
         ox, oy = self.current_orbit(now, mode)

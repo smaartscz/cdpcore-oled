@@ -606,8 +606,26 @@ def write_env_dict(env_path: Path, values: dict[str, str]) -> None:
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+BOOT_ENV_CANDIDATES = (
+    "/boot/armbianEnv.txt",
+    "/boot/dietpiEnv.txt",
+    "/boot/orangepiEnv.txt",
+)
+
+
+def _detect_boot_env() -> Path:
+    """Return the first existing Armbian/DietPi/OrangePi boot env file."""
+    for candidate in BOOT_ENV_CANDIDATES:
+        path = Path(candidate)
+        if path.is_file():
+            return path
+    raise RuntimeError(
+        "Nenalezen žádný boot env soubor (" + ", ".join(BOOT_ENV_CANDIDATES) + ")."
+    )
+
+
 def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
-    """Configure 400 kHz I2C Fast Mode in Armbian or Raspberry Pi boot config."""
+    """Configure 400 kHz I2C Fast Mode in Armbian/DietPi/OrangePi or RPi boot config."""
     # 1. Raspberry Pi config.txt
     for cfg_path in (Path("/boot/firmware/config.txt"), Path("/boot/config.txt")):
         if cfg_path.is_file():
@@ -621,11 +639,8 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
                 return "I2C Fast Mode v config.txt upraven (projevuje se po rebootu)."
             return ""
 
-    # 2. Orange Pi / Armbian (/boot/armbianEnv.txt + user overlay)
-    armbian_env = Path("/boot/armbianEnv.txt")
-    if not armbian_env.is_file():
-        return ""
-
+    # 2. Orange Pi / Armbian / DietPi (*Env.txt + /boot/overlay-user/*.dtbo)
+    boot_env = _detect_boot_env()
     overlay_name = f"i2c{port}-fastmode"
     overlay_dir = Path("/boot/overlay-user")
     dtbo_path = overlay_dir / f"{overlay_name}.dtbo"
@@ -633,7 +648,9 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
     if enabled:
         dtc = shutil.which("dtc")
         if not dtc:
-            return "Pro I2C Fast Mode na Armbianu doinstaluj 'device-tree-compiler' (sudo apt install device-tree-compiler)."
+            raise RuntimeError(
+                "Chybí 'dtc' (device-tree-compiler). Nainstaluj ho přes: sudo apt install device-tree-compiler"
+            )
         alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
         if alias_file.is_file():
             dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
@@ -645,10 +662,18 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
             f"{target_line}"
             "    __overlay__ {\n      clock-frequency = <400000>;\n    };\n  };\n};\n"
         )
-        overlay_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run([dtc, "-@", "-I", "dts", "-O", "dtb", "-o", str(dtbo_path), "-"], input=dts, text=True, check=True)
+        os.makedirs(overlay_dir, exist_ok=True)
+        subprocess.run(
+            [dtc, "-@", "-I", "dts", "-O", "dtb", "-o", str(dtbo_path), "-"],
+            input=dts,
+            text=True,
+            check=True,
+        )
+    else:
+        dtbo_path.unlink(missing_ok=True)
 
-    lines = armbian_env.read_text(encoding="utf-8").splitlines()
+    original_text = boot_env.read_text(encoding="utf-8")
+    lines = original_text.splitlines()
     found_uo = False
     new_lines: list[str] = []
     for line in lines:
@@ -665,9 +690,9 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
         new_lines.append(f"user_overlays={overlay_name}")
 
     updated = "\n".join(new_lines) + "\n"
-    if updated != armbian_env.read_text(encoding="utf-8"):
-        armbian_env.write_text(updated, encoding="utf-8")
-        return "I2C Fast Mode (400 kHz) v armbianEnv.txt upraven (projevuje se po rebootu)."
+    if updated != original_text:
+        boot_env.write_text(updated, encoding="utf-8")
+        return f"I2C Fast Mode (400 kHz) v {boot_env.name} upraven (projevuje se po rebootu)."
     return ""
 
 
@@ -766,7 +791,8 @@ class WebConfigServer:
                             enabled = cfg.get("OLED_I2C_FAST_MODE", "0") in ("1", "true", "yes")
                             extra_msg = apply_i2c_fast_mode(port, enabled)
                         except Exception as exc:
-                            extra_msg = f"I2C Fast Mode chyba: {exc}"
+                            self._send_json({"error": f"I2C Fast Mode chyba: {exc}"}, HTTPStatus.BAD_REQUEST)
+                            return
 
                     msg = "Nastavení uloženo do .env."
                     if extra_msg:
