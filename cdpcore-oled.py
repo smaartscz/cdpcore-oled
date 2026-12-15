@@ -251,19 +251,17 @@ def draw_scrolling_text(
     draw.bitmap((x, y), mask, fill="white")
 
 
-def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
-    """Fetch cover image (following redirects) and convert to crisp 1-bit OLED art."""
+def process_cover_bytes(content: bytes) -> Image.Image | None:
+    """Convert raw image bytes to crisp 1-bit 36x36 OLED art, or None if unusable."""
     try:
-        resp = requests.get(cover_url, allow_redirects=True, timeout=COVER_TIMEOUT_SEC)
-        resp.raise_for_status()
-        with Image.open(BytesIO(resp.content)) as img:
+        with Image.open(BytesIO(content)) as img:
             gray = img.convert("L")
             gray = ImageOps.fit(
                 gray,
                 (COVER_IMG_SIZE, COVER_IMG_SIZE),
                 method=Image.Resampling.LANCZOS,
             )
-            # Flat / nearly-black / featureless covers (e.g. That's the Spirit) -> CD fallback
+            # Flat / nearly-black / featureless covers (e.g. That's the Spirit) -> None
             stddev = ImageStat.Stat(gray).stddev[0]
             if stddev < 18.0:
                 return None
@@ -291,6 +289,55 @@ def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
             return mono
     except Exception:
         return None
+
+
+def fetch_cover_from_url(url: str) -> Image.Image | None:
+    """Download image from URL (following redirects) and convert to 1-bit OLED art."""
+    try:
+        resp = requests.get(
+            url,
+            allow_redirects=True,
+            timeout=COVER_TIMEOUT_SEC,
+            headers={"User-Agent": "cdpcore-oled/1.0"},
+        )
+        resp.raise_for_status()
+        return process_cover_bytes(resp.content)
+    except Exception:
+        return None
+
+
+def search_online_cover(artist: str, album: str) -> Image.Image | None:
+    """Search iTunes public API for a usable 1-bit album cover."""
+    query = " ".join(part.strip() for part in (artist, album) if part and part.strip())
+    if not query:
+        return None
+    try:
+        resp = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": query, "entity": "album", "limit": 3},
+            timeout=COVER_TIMEOUT_SEC,
+            headers={"User-Agent": "cdpcore-oled/1.0"},
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        for item in results:
+            art_url = item.get("artworkUrl100") or item.get("artworkUrl60")
+            if not art_url:
+                continue
+            bmp = fetch_cover_from_url(art_url)
+            if bmp is not None:
+                return bmp
+    except Exception:
+        return None
+    return None
+
+
+def resolve_cover_art(cover_url: str, artist: str, album: str) -> Image.Image | None:
+    """Try backend /cover first, then fall back to online search if missing/unusable."""
+    bmp = fetch_cover_from_url(cover_url)
+    if bmp is not None:
+        return bmp
+    return search_online_cover(artist, album)
 
 
 def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> None:
@@ -435,7 +482,12 @@ class OledDaemon:
         self.cover_bitmap: Image.Image | None = None
         self.cover_fetching_key: tuple[Any, ...] | None = None
 
-    def ensure_cover_for_album(self, key: tuple[Any, ...]) -> Image.Image | None:
+    def ensure_cover_for_album(
+        self,
+        key: tuple[Any, ...],
+        artist: str,
+        album: str,
+    ) -> Image.Image | None:
         """Return cached 1-bit cover art or trigger background fetch for new disc/album."""
         with self.cover_lock:
             if self.cover_key == key:
@@ -445,7 +497,7 @@ class OledDaemon:
             self.cover_fetching_key = key
 
         def worker() -> None:
-            bmp = fetch_dithered_cover(self.cover_url)
+            bmp = resolve_cover_art(self.cover_url, artist, album)
             with self.cover_lock:
                 if self.cover_fetching_key == key:
                     self.cover_key = key
@@ -650,7 +702,7 @@ class OledDaemon:
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
 
         cover_key = (artist, album, total)
-        cover_bmp = self.ensure_cover_for_album(cover_key)
+        cover_bmp = self.ensure_cover_for_album(cover_key, artist, album)
 
         scroll_key = (title, artist)
         if scroll_key != self.last_scroll_key:
