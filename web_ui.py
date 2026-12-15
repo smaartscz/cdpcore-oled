@@ -532,6 +532,7 @@ HTML_PAGE = r"""<!doctype html>
       <button type="button" class="tab-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview">Přehled</button>
       <button type="button" class="tab-btn" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings">Nastavení</button>
       <button type="button" class="tab-btn" role="tab" id="tab-features" aria-selected="false" aria-controls="panel-features">Funkce</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-diagnostics" aria-selected="false" aria-controls="panel-diagnostics">Diagnostika</button>
       <button type="button" class="tab-btn" role="tab" id="tab-ir" aria-selected="false" aria-controls="panel-ir">IR ovladač</button>
     </nav>
 
@@ -565,25 +566,6 @@ HTML_PAGE = r"""<!doctype html>
               <input type="url" id="cover-url" placeholder="https://example.com/cover.jpg" autocorrect="off" autocapitalize="none" spellcheck="false" style="max-width: 320px;">
               <button type="button" id="upload-cover-url-btn">Stáhnout z URL</button>
               <button type="button" id="delete-current-cover-btn" class="secondary">Smazat obal tohoto CD</button>
-            </div>
-          </div>
-        </details>
-        <details class="cover-upload" id="diagnostics-details">
-          <summary>Systémová diagnostika</summary>
-          <div style="margin-block-start: 0.65rem;">
-            <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
-            <div id="diag-content" class="diag-grid" aria-live="polite">
-              <span class="diag-label">Stav</span><span>Klikni pro načtení…</span>
-            </div>
-            <div id="svc-log-panel" hidden style="margin-block-start: 0.75rem;">
-              <div class="actions" style="justify-content: space-between; align-items: center;">
-                <strong id="svc-log-title" style="font-size: 0.9rem;">Logy služby</strong>
-                <div class="actions">
-                  <button type="button" id="refresh-log-btn" class="svc-btn">Obnovit logy</button>
-                  <button type="button" id="close-log-btn" class="svc-btn">Zavřít</button>
-                </div>
-              </div>
-              <pre id="svc-log-box" class="log-box"></pre>
             </div>
           </div>
         </details>
@@ -733,6 +715,28 @@ HTML_PAGE = r"""<!doctype html>
       </fieldset>
     </section>
 
+    <section id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+      <fieldset>
+        <legend>Systémová diagnostika</legend>
+        <div class="actions" style="justify-content: flex-end;">
+          <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
+        </div>
+        <div id="diag-content" class="diag-section" aria-live="polite">
+          <div class="diag-card"><span class="diag-label">Stav</span><span class="diag-value">Načítám…</span></div>
+        </div>
+        <div id="svc-log-panel" hidden style="margin-block-start: 0.75rem;">
+          <div class="actions" style="justify-content: space-between; align-items: center;">
+            <strong id="svc-log-title" style="font-size: 0.9rem;">Logy služby</strong>
+            <div class="actions">
+              <button type="button" id="refresh-log-btn" class="svc-btn">Obnovit logy</button>
+              <button type="button" id="close-log-btn" class="svc-btn">Zavřít</button>
+            </div>
+          </div>
+          <pre id="svc-log-box" class="log-box"></pre>
+        </div>
+      </fieldset>
+    </section>
+
     <section id="panel-ir" role="tabpanel" aria-labelledby="tab-ir" hidden>
       <form id="keymap-form" aria-labelledby="ir-heading">
         <fieldset>
@@ -766,6 +770,7 @@ HTML_PAGE = r"""<!doctype html>
           t.setAttribute('aria-selected', active ? 'true' : 'false');
           document.getElementById(t.getAttribute('aria-controls')).hidden = !active;
         }
+        if (tab.id === 'tab-diagnostics') loadDiagnostics();
       });
     }
     const configForm = document.getElementById('config-form');
@@ -1172,9 +1177,6 @@ HTML_PAGE = r"""<!doctype html>
       document.getElementById('svc-log-panel').hidden = true;
     });
 
-    document.getElementById('diagnostics-details').addEventListener('toggle', (e) => {
-      if (e.target.open) loadDiagnostics();
-    });
     document.getElementById('refresh-diag-btn').addEventListener('click', loadDiagnostics);
 
     setInterval(refreshStatus, 2000);
