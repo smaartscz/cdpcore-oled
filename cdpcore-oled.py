@@ -620,6 +620,8 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
         )
+        raw_time_mode = os.environ.get("OLED_TIME_MODE", "elapsed").strip().lower()
+        self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
@@ -749,6 +751,9 @@ class OledDaemon:
             else:
                 self._wake_display()
             return
+        if action == "toggle_time":
+            self.time_display_mode = "remaining" if self.time_display_mode == "elapsed" else "elapsed"
+            return
         if action in ("next", "prev"):
             now = time.monotonic()
             self.skip_anim_dir = 1 if action == "next" else -1
@@ -794,6 +799,9 @@ class OledDaemon:
                 self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
             except ValueError:
                 pass
+        if "OLED_TIME_MODE" in cfg:
+            raw_time_mode = str(cfg["OLED_TIME_MODE"]).strip().lower()
+            self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         if "DISCOGS_TOKEN" in cfg:
             self.discogs_token = cfg["DISCOGS_TOKEN"].strip()
         if "CD_DEVICE" in cfg and cfg["CD_DEVICE"].strip():
@@ -1432,6 +1440,9 @@ class OledDaemon:
         draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
         if mode in ("stopped", "loaded"):
             top_right = "PŘIPR."
+        elif self.time_display_mode == "remaining" and duration > 0:
+            remaining = max(0.0, float(duration) - float(position))
+            top_right = f"-{format_mmss(remaining)}"
         else:
             top_right = format_mmss(position)
         rw, _ = text_size(draw, top_right, self.font_10)

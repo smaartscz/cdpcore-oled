@@ -43,6 +43,7 @@ ENV_KEYS = (
     "OLED_I2C_FAST_MODE",
     "OLED_CONTRAST",
     "OLED_PLAYBACK_DIM_SEC",
+    "OLED_TIME_MODE",
     "OLED_WEB_PORT",
     "CDPCORE_API_URL",
     "CD_DEVICE",
@@ -70,6 +71,7 @@ IR_ACTIONS = (
     ("volume_up", "Hlasitost +"),
     ("volume_down", "Hlasitost −"),
     ("mute", "Ztlumit (Mute)"),
+    ("toggle_time", "Přepnout čas (uplynulý / zbývající)"),
     ("power", "Standby displeje (Zap/Vyp)"),
 )
 
@@ -600,6 +602,13 @@ HTML_PAGE = r"""<!doctype html>
             <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
             <span class="hint">Po kolika sekundách přehrávání jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
           </div>
+          <div class="field">
+            <label for="OLED_TIME_MODE">Zobrazení času skladby</label>
+            <select id="OLED_TIME_MODE" name="OLED_TIME_MODE">
+              <option value="elapsed">Uplynulý čas (např. 02:10)</option>
+              <option value="remaining">Zbývající čas (např. -03:13)</option>
+            </select>
+          </div>
           <div class="field-inline">
             <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
             <label for="OLED_I2C_FAST_MODE">I2C Fast Mode (400 kHz – rychlejší animace, vyžaduje reboot)</label>
@@ -796,6 +805,7 @@ HTML_PAGE = r"""<!doctype html>
           OLED_I2C_FAST_MODE: document.getElementById('OLED_I2C_FAST_MODE').checked ? '1' : '0',
           OLED_CONTRAST: document.getElementById('OLED_CONTRAST').value,
           OLED_PLAYBACK_DIM_SEC: document.getElementById('OLED_PLAYBACK_DIM_SEC').value.trim(),
+          OLED_TIME_MODE: document.getElementById('OLED_TIME_MODE').value,
           OLED_WEB_PORT: document.getElementById('OLED_WEB_PORT').value.trim(),
           CDPCORE_API_URL: document.getElementById('CDPCORE_API_URL').value.trim(),
           CD_DEVICE: document.getElementById('CD_DEVICE').value.trim(),
@@ -1099,6 +1109,7 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
         "OLED_I2C_FAST_MODE": os.environ.get("OLED_I2C_FAST_MODE", "0"),
         "OLED_CONTRAST": os.environ.get("OLED_CONTRAST", "70"),
         "OLED_PLAYBACK_DIM_SEC": os.environ.get("OLED_PLAYBACK_DIM_SEC", "15"),
+        "OLED_TIME_MODE": os.environ.get("OLED_TIME_MODE", "elapsed"),
         "OLED_WEB_PORT": os.environ.get("OLED_WEB_PORT", "8090"),
         "CDPCORE_API_URL": os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status"),
         "CD_DEVICE": os.environ.get("CD_DEVICE", "/dev/sr0"),
