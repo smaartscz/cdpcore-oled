@@ -379,6 +379,7 @@ HTML_PAGE = r"""<!doctype html>
     <p class="subtitle">Ovládání, živý náhled a konfigurace displeje a IR přijímače.</p>
 
     <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+    <div id="drive-error" class="status-banner err" role="alert" hidden></div>
 
     <nav class="tabs" role="tablist" aria-label="Sekce nastavení">
       <button type="button" class="tab-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview">Přehled</button>
@@ -691,6 +692,13 @@ HTML_PAGE = r"""<!doctype html>
         document.getElementById('live-status').textContent = `Stav: ${stateText} | Skladba: ${trackText}`;
         const kb = ((st.cache_bytes || 0) / 1024).toFixed(1);
         document.getElementById('cache-status').textContent = `Cache obalů: ${st.cache_count || 0} položek (${kb} KB)`;
+        const driveErr = document.getElementById('drive-error');
+        if (st.physical_disc === 'disconnected') {
+          driveErr.textContent = `Mechanika není připojena (${st.cd_device || '/dev/sr0'} nenalezeno).`;
+          driveErr.hidden = false;
+        } else {
+          driveErr.hidden = true;
+        }
       } catch (_) {}
     }
 
@@ -1172,6 +1180,8 @@ class WebUiDaemon:
         cache_bytes = sum(p.stat().st_size for p in cache_files if p.is_file())
         st.setdefault("api_ok", False)
         st.setdefault("state", "offline")
+        st.setdefault("physical_disc", "unknown")
+        st.setdefault("cd_device", os.environ.get("CD_DEVICE", "/dev/sr0"))
         st["cache_count"] = len(cache_files)
         st["cache_bytes"] = cache_bytes
         return st
