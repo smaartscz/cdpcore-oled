@@ -70,8 +70,8 @@ SKIP_ANIM_SEC = 0.6
 # Scrolling text constants
 SCROLL_PAUSE_SEC = 1.5
 SCROLL_SEPARATOR = "   •   "
-TITLE_SCROLL_SPEED = 24.0  # px/s
-ARTIST_SCROLL_SPEED = 18.0  # px/s
+TITLE_SCROLL_SPEED = 30.0  # 1 px/frame at 30 Hz
+ARTIST_SCROLL_SPEED = 15.0  # 0.5 px/frame at 30 Hz
 
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 
@@ -583,6 +583,7 @@ class OledDaemon:
         self.last_api_poll = 0.0
         self.api_ok = False
         self.status_data: dict[str, Any] = {}
+        self._api_polling = False
 
         self.last_disc_poll = 0.0
         self.physical_disc = "unknown"
@@ -679,14 +680,17 @@ class OledDaemon:
             self.last_muted = not bool(self.last_muted)
             self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
 
-        try:
-            requests.post(
-                f"{self.api_base_url}/{endpoint}",
-                json=payload,
-                timeout=API_TIMEOUT_SEC,
-            )
-        except requests.RequestException:
-            pass
+        def post_worker() -> None:
+            try:
+                self.session.post(
+                    f"{self.api_base_url}/{endpoint}",
+                    json=payload,
+                    timeout=API_TIMEOUT_SEC,
+                )
+            except requests.RequestException:
+                pass
+
+        threading.Thread(target=post_worker, daemon=True).start()
 
     def ensure_cover_for_album(
         self,
@@ -723,31 +727,41 @@ class OledDaemon:
         self.shutdown_requested = True
 
     def poll_api(self, now: float) -> None:
-        if now - self.last_api_poll < API_POLL_INTERVAL_SEC:
+        if self._api_polling or (now - self.last_api_poll < API_POLL_INTERVAL_SEC):
             return
         self.last_api_poll = now
-        try:
-            resp = self.session.get(self.api_url, timeout=API_TIMEOUT_SEC)
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, dict):
-                self.status_data = data
-                self.api_ok = True
-                raw_vol = data.get("volume")
-                if raw_vol is not None:
-                    vol = max(0, min(100, int(round(float(raw_vol)))))
-                    muted = bool(data.get("muted", False))
-                    if self.last_volume is None:
-                        self.last_volume = vol
-                        self.last_muted = muted
-                    elif vol != self.last_volume or muted != self.last_muted:
-                        self.last_volume = vol
-                        self.last_muted = muted
-                        self.volume_overlay_until = now + VOLUME_OVERLAY_SEC
-            else:
+        self._api_polling = True
+
+        def poll_worker() -> None:
+            try:
+                resp = self.session.get(self.api_url, timeout=API_TIMEOUT_SEC)
+                resp.raise_for_status()
+                data = resp.json()
+                if isinstance(data, dict):
+                    self.status_data = data
+                    self.api_ok = True
+                    raw_vol = data.get("volume")
+                    if raw_vol is not None:
+                        vol = max(0, min(100, int(round(float(raw_vol)))))
+                        muted = bool(data.get("muted", False))
+                        if self.last_volume is None:
+                            self.last_volume = vol
+                            self.last_muted = muted
+                        elif (
+                            (vol != self.last_volume or muted != self.last_muted)
+                            and time.monotonic() >= self.volume_overlay_until - (VOLUME_OVERLAY_SEC - 0.5)
+                        ):
+                            self.last_volume = vol
+                            self.last_muted = muted
+                            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
+                else:
+                    self.api_ok = False
+            except (requests.RequestException, ValueError):
                 self.api_ok = False
-        except (requests.RequestException, ValueError):
-            self.api_ok = False
+            finally:
+                self._api_polling = False
+
+        threading.Thread(target=poll_worker, daemon=True).start()
 
     def poll_physical_disc(self, now: float, state: str, has_error: bool) -> None:
         if has_error or state not in EMPTY_API_STATES:
