@@ -277,7 +277,11 @@ def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
             gray = gray.point(lambda p: 0 if p < 32 else p)
             gray = ImageEnhance.Contrast(gray).enhance(1.3)
             gray = ImageEnhance.Sharpness(gray).enhance(1.4)
-            return gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+            dithered = gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+            pixels = list(dithered.getdata())
+            if not pixels or (sum(1 for p in pixels if p > 0) / len(pixels)) < 0.03:
+                return None
+            return dithered
     except Exception:
         return None
 
@@ -650,24 +654,31 @@ class OledDaemon:
         track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
         rx = ox + COVER_BOX_SIZE + 4
         max_w = max(16, WIDTH - rx - 1)
+        cover_y = y0 + 2
 
         with canvas(self.device) as draw:
-            # Left: 38x38 album cover frame (or fallback CD icon)
-            draw.rectangle(
-                (ox, y0, ox + COVER_BOX_SIZE - 1, y0 + COVER_BOX_SIZE - 1),
-                outline="white",
-                fill="black",
-            )
+            # Left: 38x38 album cover with border, or CD-only fallback
             if cover_bmp is not None:
-                draw.bitmap((ox + 1, y0 + 1), cover_bmp, fill="white")
+                draw.rectangle(
+                    (ox, cover_y, ox + COVER_BOX_SIZE - 1, cover_y + COVER_BOX_SIZE - 1),
+                    outline="white",
+                    fill="black",
+                )
+                draw.bitmap((ox + 1, cover_y + 1), cover_bmp, fill="white")
             else:
-                draw_spinning_cd(draw, ox + COVER_BOX_SIZE // 2, y0 + COVER_BOX_SIZE // 2, 13, 0.4)
+                draw_spinning_cd(
+                    draw,
+                    ox + COVER_BOX_SIZE // 2,
+                    cover_y + COVER_BOX_SIZE // 2,
+                    16,
+                    0.4,
+                )
 
-            # Right Row 1 (y0): state icon + track/total + elapsed (or PŘIPRAVENO)
-            icon_w = draw_state_icon(draw, mode, rx, y0 + 1)
-            draw.text((rx + icon_w + 3, y0), track_label, font=self.font_11_bold, fill="white")
+            # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or PŘIPR.)
+            icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
+            draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
             if mode in ("stopped", "loaded"):
-                top_right = "PŘIPRAVENO"
+                top_right = "PŘIPR."
             else:
                 top_right = format_mmss(position)
             rw, _ = text_size(draw, top_right, self.font_10)
