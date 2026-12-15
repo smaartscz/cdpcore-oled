@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - non-Linux development fallback
 WIDTH = 128
 HEIGHT = 64
 Y_OFF = 4
-LOOP_SLEEP_SEC = 0.05  # ~20 Hz
+LOOP_SLEEP_SEC = 0.033  # ~30 Hz
 API_POLL_INTERVAL_SEC = 0.5
 API_TIMEOUT_SEC = 1.2
 DISC_POLL_INTERVAL_SEC = 1.5
@@ -586,6 +586,7 @@ class OledDaemon:
         self.last_idle_signature: tuple[Any, ...] | None = None
         self.is_dimmed = False
         self.is_asleep = False
+        self._last_frame_bytes: bytes | None = None
 
         self.orbit_start = time.monotonic()
         self.last_scroll_key: tuple[str, str] = ("", "")
@@ -779,6 +780,7 @@ class OledDaemon:
         """Handle 30 s dim and 300 s sleep for inactive states."""
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
+                self._last_frame_bytes = None
                 self.device.show()
                 self.is_asleep = False
             if self.is_dimmed:
@@ -804,6 +806,7 @@ class OledDaemon:
             self.last_idle_signature = sig
             self.idle_since = now
             if self.is_asleep:
+                self._last_frame_bytes = None
                 self.device.show()
                 self.is_asleep = False
             if self.is_dimmed:
@@ -819,6 +822,7 @@ class OledDaemon:
         sleep_timeout = CONNECT_SLEEP_TIMEOUT_SEC if mode == "connecting" else SLEEP_TIMEOUT_SEC
         if idle_elapsed >= sleep_timeout:
             if not self.is_asleep:
+                self._last_frame_bytes = None
                 self.device.clear()
                 self.device.hide()
                 self.is_asleep = True
@@ -835,48 +839,57 @@ class OledDaemon:
         return ORBIT_STEPS[idx]
 
     def render(self, now: float, mode: str) -> None:
-        """Render the current screen to the OLED."""
+        """Render the current screen to the OLED, skipping unchanged frames."""
         if self.is_asleep:
             return
 
         if mode in ("truly_empty", "tray_open", "non_audio"):
             self.clear_cover_cache()
 
+        frame = Image.new("1", (WIDTH, HEIGHT), 0)
+        draw = ImageDraw.Draw(frame)
+        self._draw_frame(draw, now, mode)
+
+        raw = frame.tobytes()
+        if raw != self._last_frame_bytes:
+            self._last_frame_bytes = raw
+            self.device.display(frame)
+
+    def _draw_frame(self, draw: ImageDraw.ImageDraw, now: float, mode: str) -> None:
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
 
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
             muted = bool(self.last_muted)
-            with canvas(self.device) as draw:
-                draw.rounded_rectangle(
-                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
-                    radius=4,
-                    outline="white",
-                    fill="black",
-                )
-                if muted:
-                    draw_large_muted_speaker(draw, WIDTH // 2 + ox, y0 + 21)
-                    draw_centered_text(draw, "ZTLUMENO", y0 + 38, self.font_10, WIDTH // 2 + ox)
-                else:
-                    label = "HLASITOST"
-                    lw, _ = text_size(draw, label, self.font_11_bold)
-                    icon_w = 13
-                    gap = 4
-                    total_w = icon_w + gap + lw
-                    start_x = WIDTH // 2 + ox - total_w // 2
-                    draw_speaker_icon(draw, start_x, y0 + 5, vol == 0)
-                    draw.text((start_x + icon_w + gap, y0 + 5), label, font=self.font_11_bold, fill="white")
-                    draw_centered_text(draw, f"{vol} %", y0 + 18, self.font_22, WIDTH // 2 + ox)
-                    bar_x0 = 14 + ox
-                    bar_x1 = WIDTH - 15
-                    bar_y0 = y0 + 44
-                    bar_y1 = y0 + 49
-                    draw.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline="white", fill="black")
-                    if vol > 0:
-                        fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * (vol / 100.0)))
-                        if fill_x > bar_x0:
-                            draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            if muted:
+                draw_large_muted_speaker(draw, WIDTH // 2 + ox, y0 + 21)
+                draw_centered_text(draw, "ZTLUMENO", y0 + 38, self.font_10, WIDTH // 2 + ox)
+            else:
+                label = "HLASITOST"
+                lw, _ = text_size(draw, label, self.font_11_bold)
+                icon_w = 13
+                gap = 4
+                total_w = icon_w + gap + lw
+                start_x = WIDTH // 2 + ox - total_w // 2
+                draw_speaker_icon(draw, start_x, y0 + 5, vol == 0)
+                draw.text((start_x + icon_w + gap, y0 + 5), label, font=self.font_11_bold, fill="white")
+                draw_centered_text(draw, f"{vol} %", y0 + 18, self.font_22, WIDTH // 2 + ox)
+                bar_x0 = 14 + ox
+                bar_x1 = WIDTH - 15
+                bar_y0 = y0 + 44
+                bar_y1 = y0 + 49
+                draw.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline="white", fill="black")
+                if vol > 0:
+                    fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * (vol / 100.0)))
+                    if fill_x > bar_x0:
+                        draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
             return
 
         if now < self.skip_anim_until and mode not in ("connecting", "error", "powering_off"):
@@ -885,56 +898,50 @@ class OledDaemon:
             eased = 1.0 - (1.0 - p) * (1.0 - p)
             slide_px = int(round((-18 + 36 * eased) * self.skip_anim_dir))
             skip_label = "DALŠÍ SKLADBA" if self.skip_anim_dir >= 0 else "PŘEDCHOZÍ"
-            with canvas(self.device) as draw:
-                draw.rounded_rectangle(
-                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
-                    radius=4,
-                    outline="white",
-                    fill="black",
-                )
-                draw_skip_icon(draw, WIDTH // 2 + ox + slide_px, y0 + 22, self.skip_anim_dir)
-                draw_centered_text(draw, skip_label, y0 + 39, self.font_10, WIDTH // 2 + ox)
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_skip_icon(draw, WIDTH // 2 + ox + slide_px, y0 + 22, self.skip_anim_dir)
+            draw_centered_text(draw, skip_label, y0 + 39, self.font_10, WIDTH // 2 + ox)
             return
 
         if mode == "connecting":
-            with canvas(self.device) as draw:
-                draw_centered_text(draw, "Připojování...", y0 + 16, self.font_15, WIDTH // 2 + ox)
-                draw_centered_text(draw, self.api_host_port, y0 + 38, self.font_11, WIDTH // 2 + ox)
+            draw_centered_text(draw, "Připojování...", y0 + 16, self.font_15, WIDTH // 2 + ox)
+            draw_centered_text(draw, self.api_host_port, y0 + 38, self.font_11, WIDTH // 2 + ox)
             return
 
         if mode == "error":
             msg = str(self.status_data.get("error_message") or self.status_data.get("error") or "")[:42]
             line1 = msg[:21].strip()
             line2 = msg[21:42].strip()
-            with canvas(self.device) as draw:
-                draw.rectangle((ox, y0, WIDTH - 1, y0 + 15), fill="white")
-                draw_centered_text(draw, "! CHYBA MECHANIKY !", y0 + 2, self.font_10, WIDTH // 2 + ox, fill="black")
-                if line1:
-                    draw_centered_text(draw, line1, y0 + 22, self.font_10, WIDTH // 2 + ox)
-                if line2:
-                    draw_centered_text(draw, line2, y0 + 36, self.font_10, WIDTH // 2 + ox)
+            draw.rectangle((ox, y0, WIDTH - 1, y0 + 15), fill="white")
+            draw_centered_text(draw, "! CHYBA MECHANIKY !", y0 + 2, self.font_10, WIDTH // 2 + ox, fill="black")
+            if line1:
+                draw_centered_text(draw, line1, y0 + 22, self.font_10, WIDTH // 2 + ox)
+            if line2:
+                draw_centered_text(draw, line2, y0 + 36, self.font_10, WIDTH // 2 + ox)
             return
 
         if mode == "non_audio":
-            with canvas(self.device) as draw:
-                draw.rounded_rectangle((6 + ox, y0 + 8, WIDTH - 7 + ox, y0 + 28), radius=3, outline="white")
-                draw_centered_text(draw, "NEPODPOROVÁNO", y0 + 12, self.font_11_bold, WIDTH // 2 + ox)
-                draw_centered_text(draw, "DVD / Datový disk", y0 + 36, self.font_11, WIDTH // 2 + ox)
+            draw.rounded_rectangle((6 + ox, y0 + 8, WIDTH - 7 + ox, y0 + 28), radius=3, outline="white")
+            draw_centered_text(draw, "NEPODPOROVÁNO", y0 + 12, self.font_11_bold, WIDTH // 2 + ox)
+            draw_centered_text(draw, "DVD / Datový disk", y0 + 36, self.font_11, WIDTH // 2 + ox)
             return
 
         if mode == "loading":
             angle = (now * 9.0) % (2.0 * math.pi)
             dots = "." * (int(now * 2) % 4)
-            with canvas(self.device) as draw:
-                draw_spinning_cd(draw, 22 + ox, y0 + 28, 14, angle)
-                draw.text((46 + ox, y0 + 14), f"Načítám{dots}", font=self.font_11_bold, fill="white")
-                draw.text((46 + ox, y0 + 32), "Čtení disku", font=self.font_10, fill="white")
+            draw_spinning_cd(draw, 22 + ox, y0 + 28, 14, angle)
+            draw.text((46 + ox, y0 + 14), f"Načítám{dots}", font=self.font_11_bold, fill="white")
+            draw.text((46 + ox, y0 + 32), "Čtení disku", font=self.font_10, fill="white")
             return
 
         if mode == "tray_open":
-            with canvas(self.device) as draw:
-                draw_centered_text(draw, "OTEVŘENÁ", y0 + 12, self.font_15, WIDTH // 2 + ox)
-                draw_centered_text(draw, "MECHANIKA", y0 + 32, self.font_15, WIDTH // 2 + ox)
+            draw_centered_text(draw, "OTEVŘENÁ", y0 + 12, self.font_15, WIDTH // 2 + ox)
+            draw_centered_text(draw, "MECHANIKA", y0 + 32, self.font_15, WIDTH // 2 + ox)
             return
 
         if mode == "truly_empty":
@@ -944,8 +951,7 @@ class OledDaemon:
                 positions = [(12, 10), (42, 16), (20, 34), (48, 40), (14, 24)]
                 self.empty_saver_pos = positions[step % len(positions)]
             ex, ey = self.empty_saver_pos
-            with canvas(self.device) as draw:
-                draw.text((ex, Y_OFF + ey), "Žádné CD", font=self.font_15, fill="white")
+            draw.text((ex, Y_OFF + ey), "Žádné CD", font=self.font_15, fill="white")
             return
 
         # Active player screen (playing, paused, stopped, loaded)
@@ -963,17 +969,16 @@ class OledDaemon:
             cx = WIDTH // 2 + ox
             pulse = int(round(2.0 * math.sin(now * 3.5)))
             bob = int(round(1.0 * math.cos(now * 3.5)))
-            with canvas(self.device) as draw:
-                draw.rounded_rectangle(
-                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
-                    radius=4,
-                    outline="white",
-                    fill="black",
-                )
-                # Animated pulsing pause icon
-                draw.rectangle((cx - 10 - pulse, y0 + 10 + bob, cx - 4 - pulse, y0 + 28 + bob), fill="white")
-                draw.rectangle((cx + 4 + pulse, y0 + 10 + bob, cx + 10 + pulse, y0 + 28 + bob), fill="white")
-                draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            # Animated pulsing pause icon
+            draw.rectangle((cx - 10 - pulse, y0 + 10 + bob, cx - 4 - pulse, y0 + 28 + bob), fill="white")
+            draw.rectangle((cx + 4 + pulse, y0 + 10 + bob, cx + 10 + pulse, y0 + 28 + bob), fill="white")
+            draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
             return
 
         cover_key = (artist, album, total)
@@ -989,90 +994,89 @@ class OledDaemon:
         max_w = max(16, WIDTH - rx - 1)
         cover_y = y0 + 2
 
-        with canvas(self.device) as draw:
-            # Left: 38x38 album cover with border, or CD-only fallback
-            if cover_bmp is not None:
-                draw.rectangle(
-                    (ox, cover_y, ox + COVER_BOX_SIZE - 1, cover_y + COVER_BOX_SIZE - 1),
-                    outline="white",
-                    fill="black",
-                )
-                draw.bitmap((ox + 1, cover_y + 1), cover_bmp, fill="white")
-            else:
-                cd_angle = (now * 3.5) % (2.0 * math.pi) if mode == "playing" else 0.4
-                draw_spinning_cd(
-                    draw,
-                    ox + COVER_BOX_SIZE // 2,
-                    cover_y + COVER_BOX_SIZE // 2,
-                    16,
-                    cd_angle,
-                )
-
-            # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or PŘIPR.)
-            icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
-            draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
-            if mode in ("stopped", "loaded"):
-                top_right = "PŘIPR."
-            else:
-                top_right = format_mmss(position)
-            rw, _ = text_size(draw, top_right, self.font_10)
-            draw.text((WIDTH - rw - 1, y0 + 1), top_right, font=self.font_10, fill="white")
-
-            # Right Row 2 (y0 + 13): Track title
-            draw_scrolling_text(
+        # Left: 38x38 album cover with border, or CD-only fallback
+        if cover_bmp is not None:
+            draw.rectangle(
+                (ox, cover_y, ox + COVER_BOX_SIZE - 1, cover_y + COVER_BOX_SIZE - 1),
+                outline="white",
+                fill="black",
+            )
+            draw.bitmap((ox + 1, cover_y + 1), cover_bmp, fill="white")
+        else:
+            cd_angle = (now * 3.5) % (2.0 * math.pi) if mode == "playing" else 0.4
+            draw_spinning_cd(
                 draw,
-                title,
-                rx,
-                y0 + 13,
-                max_w,
-                self.font_11_bold,
-                scroll_elapsed,
-                TITLE_SCROLL_SPEED,
+                ox + COVER_BOX_SIZE // 2,
+                cover_y + COVER_BOX_SIZE // 2,
+                16,
+                cd_angle,
             )
 
-            # Right Row 3 (y0 + 27): C2 warning or artist/album
-            if c2_errors > 0:
-                draw_scrolling_text(
-                    draw,
-                    f"! C2: {c2_errors}",
-                    rx,
-                    y0 + 27,
-                    max_w,
-                    self.font_10,
-                    scroll_elapsed,
-                    ARTIST_SCROLL_SPEED,
-                )
-            else:
-                draw_scrolling_text(
-                    draw,
-                    artist,
-                    rx,
-                    y0 + 27,
-                    max_w,
-                    self.font_10,
-                    scroll_elapsed,
-                    ARTIST_SCROLL_SPEED,
-                )
+        # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or PŘIPR.)
+        icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
+        draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
+        if mode in ("stopped", "loaded"):
+            top_right = "PŘIPR."
+        else:
+            top_right = format_mmss(position)
+        rw, _ = text_size(draw, top_right, self.font_10)
+        draw.text((WIDTH - rw - 1, y0 + 1), top_right, font=self.font_10, fill="white")
 
-            # Right Row 4 (y0 + 38): Total duration
-            if mode not in ("stopped", "loaded") and duration > 0:
-                dur_label = format_mmss(duration)
-                dw, _ = text_size(draw, dur_label, self.font_10)
-                draw.text((WIDTH - dw - 1, y0 + 38), dur_label, font=self.font_10, fill="white")
+        # Right Row 2 (y0 + 13): Track title
+        draw_scrolling_text(
+            draw,
+            title,
+            rx,
+            y0 + 13,
+            max_w,
+            self.font_11_bold,
+            scroll_elapsed,
+            TITLE_SCROLL_SPEED,
+        )
 
-            # Bottom progress bar (y0 + 50)
-            bar_x0 = ox + 1
-            bar_x1 = WIDTH - 2
-            bar_y = y0 + 50
-            draw.line((bar_x0, bar_y - 2, bar_x0, bar_y + 2), fill="white")
-            draw.line((bar_x1, bar_y - 2, bar_x1, bar_y + 2), fill="white")
-            for dx in range(bar_x0 + 2, bar_x1 - 1, 3):
-                draw.point((dx, bar_y), fill="white")
-            if duration > 0:
-                ratio = max(0.0, min(1.0, position / duration))
-                fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * ratio))
-                if fill_x > bar_x0:
-                    draw.rectangle((bar_x0, bar_y - 1, fill_x, bar_y + 1), fill="white")
+        # Right Row 3 (y0 + 27): C2 warning or artist/album
+        if c2_errors > 0:
+            draw_scrolling_text(
+                draw,
+                f"! C2: {c2_errors}",
+                rx,
+                y0 + 27,
+                max_w,
+                self.font_10,
+                scroll_elapsed,
+                ARTIST_SCROLL_SPEED,
+            )
+        else:
+            draw_scrolling_text(
+                draw,
+                artist,
+                rx,
+                y0 + 27,
+                max_w,
+                self.font_10,
+                scroll_elapsed,
+                ARTIST_SCROLL_SPEED,
+            )
+
+        # Right Row 4 (y0 + 38): Total duration
+        if mode not in ("stopped", "loaded") and duration > 0:
+            dur_label = format_mmss(duration)
+            dw, _ = text_size(draw, dur_label, self.font_10)
+            draw.text((WIDTH - dw - 1, y0 + 38), dur_label, font=self.font_10, fill="white")
+
+        # Bottom progress bar (y0 + 50)
+        bar_x0 = ox + 1
+        bar_x1 = WIDTH - 2
+        bar_y = y0 + 50
+        draw.line((bar_x0, bar_y - 2, bar_x0, bar_y + 2), fill="white")
+        draw.line((bar_x1, bar_y - 2, bar_x1, bar_y + 2), fill="white")
+        for dx in range(bar_x0 + 2, bar_x1 - 1, 3):
+            draw.point((dx, bar_y), fill="white")
+        if duration > 0:
+            ratio = max(0.0, min(1.0, position / duration))
+            fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * ratio))
+            if fill_x > bar_x0:
+                draw.rectangle((bar_x0, bar_y - 1, fill_x, bar_y + 1), fill="white")
 
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self.request_shutdown)
