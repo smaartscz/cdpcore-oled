@@ -21,6 +21,10 @@ from luma.core.interface.serial import i2c
 from luma.core.render import canvas
 from luma.oled.device import sh1106
 
+try:
+    from smbus2 import i2c_msg
+except ImportError:  # pragma: no cover - optional fallback
+    i2c_msg = None  # type: ignore[assignment]
 from ir_control import IrController, load_ir_keymap
 from web_ui import WebConfigServer
 
@@ -561,8 +565,9 @@ class OledDaemon:
         self.ir_enabled = os.environ.get("IR_ENABLED", "1").lower() in ("1", "true", "yes")
         self.ir_device = os.environ.get("IR_DEVICE", "").strip()
 
-        serial = i2c(port=i2c_port, address=i2c_addr)
-        self.device = sh1106(serial, width=WIDTH, height=HEIGHT)
+        self.i2c_addr = i2c_addr
+        self.serial = i2c(port=i2c_port, address=i2c_addr)
+        self.device = sh1106(self.serial, width=WIDTH, height=HEIGHT)
         self.device.contrast(self.contrast_normal)
         self.device.show()
 
@@ -587,6 +592,7 @@ class OledDaemon:
         self.is_dimmed = False
         self.is_asleep = False
         self._last_frame_bytes: bytes | None = None
+        self._last_pages: list[bytes | None] = [None] * 8
 
         self.orbit_start = time.monotonic()
         self.last_scroll_key: tuple[str, str] = ("", "")
@@ -781,6 +787,7 @@ class OledDaemon:
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
                 self._last_frame_bytes = None
+                self._last_pages = [None] * 8
                 self.device.show()
                 self.is_asleep = False
             if self.is_dimmed:
@@ -807,6 +814,7 @@ class OledDaemon:
             self.idle_since = now
             if self.is_asleep:
                 self._last_frame_bytes = None
+                self._last_pages = [None] * 8
                 self.device.show()
                 self.is_asleep = False
             if self.is_dimmed:
@@ -823,6 +831,7 @@ class OledDaemon:
         if idle_elapsed >= sleep_timeout:
             if not self.is_asleep:
                 self._last_frame_bytes = None
+                self._last_pages = [None] * 8
                 self.device.clear()
                 self.device.hide()
                 self.is_asleep = True
@@ -853,7 +862,39 @@ class OledDaemon:
         raw = frame.tobytes()
         if raw != self._last_frame_bytes:
             self._last_frame_bytes = raw
-            self.device.display(frame)
+            self._flush_dirty_pages(raw)
+
+    def _flush_dirty_pages(self, raw: bytes) -> None:
+        """Send only changed 8-px pages (128 B each) in single I2C transactions."""
+        bus = getattr(self.serial, "_bus", None)
+        use_rdwr = i2c_msg is not None and bus is not None and hasattr(bus, "i2c_rdwr")
+        row_bytes = WIDTH // 8  # 16 bytes per row in 1-bit Pillow buffer
+
+        for page in range(8):
+            page_buf = bytearray(WIDTH)
+            base_row = page * 8
+            for col_byte in range(row_bytes):
+                rows = [raw[(base_row + r) * row_bytes + col_byte] for r in range(8)]
+                for bit in range(8):
+                    mask = 0x80 >> bit
+                    val = 0
+                    for r in range(8):
+                        if rows[r] & mask:
+                            val |= 1 << r
+                    page_buf[col_byte * 8 + bit] = val
+
+            page_bytes = bytes(page_buf)
+            if page_bytes == self._last_pages[page]:
+                continue
+            self._last_pages[page] = page_bytes
+
+            if use_rdwr:
+                cmd_msg = i2c_msg.write(self.i2c_addr, bytes((0x00, 0xB0 + page, 0x02, 0x10)))
+                data_msg = i2c_msg.write(self.i2c_addr, b"\x40" + page_bytes)
+                bus.i2c_rdwr(cmd_msg, data_msg)
+            else:
+                self.device.command(0xB0 + page, 0x02, 0x10)
+                self.device.data(list(page_bytes))
 
     def _draw_frame(self, draw: ImageDraw.ImageDraw, now: float, mode: str) -> None:
         ox, oy = self.current_orbit(now, mode)

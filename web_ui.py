@@ -634,9 +634,15 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
         dtc = shutil.which("dtc")
         if not dtc:
             return "Pro I2C Fast Mode na Armbianu doinstaluj 'device-tree-compiler' (sudo apt install device-tree-compiler)."
+        alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
+        if alias_file.is_file():
+            dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+            target_line = f'  fragment@0 {{\n    target-path = "{dt_path}";\n'
+        else:
+            target_line = f"  fragment@0 {{\n    target = <&i2c{port}>;\n"
         dts = (
             "/dts-v1/;\n/plugin/;\n/ {\n"
-            f"  fragment@0 {{\n    target = <&i2c{port}>;\n"
+            f"{target_line}"
             "    __overlay__ {\n      clock-frequency = <400000>;\n    };\n  };\n};\n"
         )
         overlay_dir.mkdir(parents=True, exist_ok=True)
