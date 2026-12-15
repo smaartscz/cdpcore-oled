@@ -23,6 +23,8 @@ from PIL import Image, ImageOps
 
 from ir_control import (
     DEFAULT_KEYMAP,
+    IR_NAME_HINTS,
+    find_ir_device,
     list_input_devices,
     load_ir_keymap,
     save_ir_keymap,
@@ -980,13 +982,25 @@ def collect_system_diagnostics(app_dir: Path, env_path: Path) -> dict[str, Any]:
                 freq_hz = int.from_bytes(raw, "big")
 
     cd_device = cfg.get("CD_DEVICE", "/dev/sr0")
+    active_ir = find_ir_device(cfg.get("IR_DEVICE", ""))
+    rc_events = {
+        f"/dev/input/{p.name}"
+        for p in Path("/sys/class/rc").glob("rc*/input*/event*")
+    }
+    ir_devices = [
+        (path, name)
+        for path, name in list_input_devices()
+        if path == active_ir
+        or path in rc_events
+        or any(hint in name.lower() for hint in IR_NAME_HINTS)
+    ]
     return {
         "services": services,
         "git_version": git_version,
         "soc_temp_c": soc_temp_c,
         "i2c": {"port": i2c_port, "freq_hz": freq_hz},
         "cd_drive": {"device": cd_device, "present": os.path.exists(cd_device)},
-        "input_devices": list_input_devices(),
+        "input_devices": ir_devices,
     }
 
 
