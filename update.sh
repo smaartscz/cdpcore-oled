@@ -14,11 +14,12 @@ echo "==> Stahuji aktualizace z GitHubu..."
 git -C "${INSTALL_DIR}" config core.fileMode false
 git -C "${INSTALL_DIR}" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
 git -C "${INSTALL_DIR}" fetch --prune --tags origin
+git -C "${INSTALL_DIR}" reset --hard
 
 if [[ -n "${TARGET_REF}" ]]; then
   echo "==> Přepínám na '${TARGET_REF}'..."
   if git -C "${INSTALL_DIR}" show-ref --verify --quiet "refs/remotes/origin/${TARGET_REF}"; then
-    git -C "${INSTALL_DIR}" checkout -B "${TARGET_REF}" "origin/${TARGET_REF}"
+    git -C "${INSTALL_DIR}" checkout -f -B "${TARGET_REF}" "origin/${TARGET_REF}"
   else
     git -C "${INSTALL_DIR}" checkout -f "${TARGET_REF}"
   fi
