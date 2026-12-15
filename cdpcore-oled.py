@@ -309,6 +309,25 @@ def draw_warning_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     draw.point((cx, cy + 4), fill="white")
 
 
+def draw_disconnected_drive_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a 26x24 optical drive icon with an unplugged cable indicator."""
+    # Optical drive bezel + disc slot + eject indicator
+    draw.rounded_rectangle(
+        (cx - 13, cy - 11, cx + 13, cy + 1),
+        radius=2,
+        outline="white",
+        fill="black",
+    )
+    draw.line((cx - 9, cy - 7, cx + 9, cy - 7), fill="white", width=1)
+    draw.rectangle((cx + 7, cy - 3, cx + 10, cy - 2), fill="white")
+    # Unplugged cable with X gap underneath
+    draw.line((cx - 12, cy + 8, cx - 5, cy + 8), fill="white", width=1)
+    draw.line((cx - 2, cy + 5, cx + 2, cy + 11), fill="white", width=1)
+    draw.line((cx - 2, cy + 11, cx + 2, cy + 5), fill="white", width=1)
+    draw.rectangle((cx + 5, cy + 6, cx + 8, cy + 10), fill="white")
+    draw.line((cx + 8, cy + 8, cx + 12, cy + 8), fill="white", width=1)
+
+
 def draw_scrolling_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -1294,16 +1313,10 @@ class OledDaemon:
             return
 
         if mode == "drive_disconnected":
-            cx = WIDTH // 2 + ox
-            draw.rounded_rectangle(
-                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
-                radius=4,
-                outline="white",
-                fill="black",
-            )
-            draw_warning_icon(draw, cx, y0 + 13)
-            draw_centered_text(draw, "ODPOJENO", y0 + 25, self.font_11_bold, cx)
-            draw_centered_text(draw, "Mechanika nenalezena", y0 + 39, self.font_10, cx)
+            draw_disconnected_drive_icon(draw, 22 + ox, y0 + 28)
+            draw.text((46 + ox, y0 + 11), "Mechanika", font=self.font_11_bold, fill="white")
+            draw.text((46 + ox, y0 + 25), "odpojena", font=self.font_11_bold, fill="white")
+            draw.text((46 + ox, y0 + 41), self.cd_device, font=self.font_10, fill="white")
             return
 
         if mode == "non_audio":
