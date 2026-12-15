@@ -9,6 +9,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -334,8 +335,10 @@ def fetch_cover_from_url(url: str) -> Image.Image | None:
 
 
 def _norm_text(value: str) -> str:
-    """Normalize text for case-insensitive album/artist matching."""
-    cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in value.casefold())
+    """Normalize text (strip diacritics/punctuation) for album/artist matching."""
+    decomposed = unicodedata.normalize("NFKD", value)
+    no_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in no_marks.casefold())
     return " ".join(cleaned.split())
 
 
@@ -388,12 +391,60 @@ def search_online_cover(artist: str, album: str) -> Image.Image | None:
     return None
 
 
-def resolve_cover_art(cover_url: str, artist: str, album: str) -> Image.Image | None:
-    """Try backend /cover first, then fall back to online search if missing/unusable."""
+def search_discogs_cover(artist: str, album: str, token: str) -> Image.Image | None:
+    """Search Discogs API (requires DISCOGS_TOKEN) for a usable 1-bit album cover."""
+    norm_album = _norm_text(album)
+    if not token or not norm_album:
+        return None
+    params: dict[str, Any] = {"type": "release", "per_page": 10}
+    if artist and artist.strip():
+        params["artist"] = artist.strip()
+        params["release_title"] = album.strip()
+    else:
+        params["q"] = album.strip()
+    try:
+        resp = requests.get(
+            "https://api.discogs.com/database/search",
+            params=params,
+            timeout=COVER_TIMEOUT_SEC,
+            headers={
+                "User-Agent": "cdpcore-oled/1.0",
+                "Authorization": f"Discogs token={token}",
+            },
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        for item in results:
+            title = _norm_text(str(item.get("title") or ""))
+            if norm_album not in title:
+                continue
+            img_url = item.get("cover_image") or item.get("thumb") or ""
+            if not img_url or "spacer.gif" in img_url:
+                continue
+            bmp = fetch_cover_from_url(img_url)
+            if bmp is not None:
+                return bmp
+    except Exception:
+        return None
+    return None
+
+
+def resolve_cover_art(
+    cover_url: str,
+    artist: str,
+    album: str,
+    discogs_token: str = "",
+) -> Image.Image | None:
+    """Try backend /cover, then iTunes, then Discogs (if DISCOGS_TOKEN is set)."""
     bmp = fetch_cover_from_url(cover_url)
     if bmp is not None:
         return bmp
-    return search_online_cover(artist, album)
+    bmp = search_online_cover(artist, album)
+    if bmp is not None:
+        return bmp
+    if discogs_token:
+        return search_discogs_cover(artist, album, discogs_token)
+    return None
 
 
 def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> None:
@@ -485,6 +536,7 @@ class OledDaemon:
         self.cover_url = os.environ.get("CDPCORE_COVER_URL") or urlunparse(
             parsed._replace(path="/cover", query="", fragment="")
         )
+        self.discogs_token = os.environ.get("DISCOGS_TOKEN", "").strip()
 
         serial = i2c(port=i2c_port, address=i2c_addr)
         self.device = sh1106(serial, width=WIDTH, height=HEIGHT)
@@ -543,7 +595,7 @@ class OledDaemon:
             self.cover_fetching_key = key
 
         def worker() -> None:
-            bmp = resolve_cover_art(self.cover_url, artist, album)
+            bmp = resolve_cover_art(self.cover_url, artist, album, self.discogs_token)
             with self.cover_lock:
                 if self.cover_fetching_key == key:
                     self.cover_key = key
