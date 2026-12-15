@@ -202,6 +202,28 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             self.assertEqual(daemon.skip_anim_dir, 1)
             self.assertGreater(daemon.skip_anim_until, time.monotonic())
 
+    def test_time_display_mode_toggle_and_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self, OLED_TIME_MODE="elapsed")
+            daemon.api_ok = True
+            daemon.status_data = {
+                "state": "playing",
+                "track_number": 1,
+                "tracks_total": 10,
+                "track_title": "Test Song",
+                "artist": "Test Artist",
+                "elapsed": 70,
+                "duration": 200,
+            }
+            self.assertEqual(daemon.time_display_mode, "elapsed")
+            daemon.handle_ir_action("toggle_time")
+            self.assertEqual(daemon.time_display_mode, "remaining")
+            daemon.render(time.monotonic(), "playing")
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
+            daemon.apply_runtime_config({"OLED_TIME_MODE": "elapsed"})
+            self.assertEqual(daemon.time_display_mode, "elapsed")
+
     def test_night_schedule_window_and_contrast(self) -> None:
         from datetime import datetime
 

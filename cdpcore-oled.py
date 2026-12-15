@@ -647,6 +647,8 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
         )
+        raw_time_mode = os.environ.get("OLED_TIME_MODE", "elapsed").strip().lower()
+        self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
         self.night_start = os.environ.get("OLED_NIGHT_START", "22:00").strip()
         self.night_end = os.environ.get("OLED_NIGHT_END", "07:00").strip()
@@ -783,6 +785,9 @@ class OledDaemon:
             else:
                 self._wake_display()
             return
+        if action == "toggle_time":
+            self.time_display_mode = "remaining" if self.time_display_mode == "elapsed" else "elapsed"
+            return
         if action in ("next", "prev"):
             now = time.monotonic()
             self.skip_anim_dir = 1 if action == "next" else -1
@@ -828,6 +833,9 @@ class OledDaemon:
                 self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
             except ValueError:
                 pass
+        if "OLED_TIME_MODE" in cfg:
+            raw_time_mode = str(cfg["OLED_TIME_MODE"]).strip().lower()
+            self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         if "OLED_NIGHT_SCHEDULE_ENABLED" in cfg:
             self.night_schedule_enabled = str(cfg["OLED_NIGHT_SCHEDULE_ENABLED"]).strip().lower() in ("1", "true", "yes")
         if "OLED_NIGHT_START" in cfg and _parse_hhmm(cfg["OLED_NIGHT_START"]) is not None:
@@ -1487,6 +1495,9 @@ class OledDaemon:
         draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
         if mode in ("stopped", "loaded"):
             top_right = "PŘIPR."
+        elif self.time_display_mode == "remaining" and duration > 0:
+            remaining = max(0.0, float(duration) - float(position))
+            top_right = f"-{format_mmss(remaining)}"
         else:
             top_right = format_mmss(position)
         rw, _ = text_size(draw, top_right, self.font_10)
