@@ -1,7 +1,13 @@
 # cdpcore-oled
 
 Obsluha 128×64 I2C OLED displeje (řadič **SH1106**) pro CD přehrávač **CDPcore**.
-Obsahuje bootovací splash screen (`cdpcore-oled-boot.py`), hlavní stavový démon (`cdpcore-oled.py`) s 1-bitovými obaly alb, lokální cache, ochranou proti vypálení, IR ovládáním přes Linux `evdev` (`ir_control.py`) a WebGUI pro konfiguraci (`web_ui.py`).
+Projekt je rozdělený do tří samostatných `systemd` služeb (plus jednorázový boot splash):
+- **`cdpcore-oled.service` (`cdpcore-oled.py`)** – vykreslování na SH1106 I2C displej, 1-bitové obaly alb s lokální cache, animace a ochrana proti vypálení.
+- **`cdpcore-oled-ir.service` (`ir_control.py`)** – samostatný přijímač IR ovladače přes Linux `evdev`.
+- **`cdpcore-oled-web.service` (`web_ui.py`)** – WebGUI nastavení, živý náhled displeje a učení IR ovladače na portu `8090`.
+- **`cdpcore-oled-boot.service` (`cdpcore-oled-boot.py`)** – bootovací splash screen.
+
+Služby spolu komunikují přes RAM adresář `/run/cdpcore-oled/` a lokální UDP IPC (`127.0.0.1:8091`, modul `runtime_ipc.py`).
 
 ---
 
@@ -38,17 +44,16 @@ cd /opt/cdpcore-oled
 sudo bash install.sh
 ```
 
-Instalační skript nainstaluje systémové závislosti (`fonts-dejavu-core`, `python3-venv`, `i2c-tools`, vývojové hlavičky pro Pillow), vytvoří virtuální prostředí v `/opt/cdpcore-oled/venv`, a zaregistruje služby `cdpcore-oled-boot.service` a `cdpcore-oled.service`.
+Instalační skript nainstaluje systémové závislosti (`fonts-dejavu-core`, `python3-venv`, `i2c-tools`, vývojové hlavičky pro Pillow), vytvoří virtuální prostředí v `/opt/cdpcore-oled/venv` a zaregistruje služby `cdpcore-oled-boot.service`, `cdpcore-oled.service`, `cdpcore-oled-ir.service` a `cdpcore-oled-web.service`.
 
 ---
 
 ## 3. WebGUI nastavení (`:8090`)
 
-Démon spouští vestavěné WebGUI na portu `8090` (`http://<IP-zarizeni>:8090`), kde lze bez editace souborů:
-- sledovat živý stav přehrávače a velikost `cover_cache/` (max 200 obalů, LRU),
-- nahrát vlastní obal pro aktuálně vložené CD nebo vymazat cache obalů,
-- upravovat `.env` konfiguraci (včetně jasu displeje, nočního útlumu a I2C Fast Mode `400 kHz`),
-- živě zachytávat a mapovat tlačítka libovolného IR ovladače (`ir_keymap.json`).
+Služba `cdpcore-oled-web.service` spouští WebGUI na portu `8090` (`http://<IP-zarizeni>:8090`) rozdělené do tří záložek:
+- **Přehled:** živý 3× zvětšený `128×64` náhled OLED displeje, aktuální stav přehrávače, velikost `cover_cache/` (max 200 obalů, LRU), nahrání vlastního obalu pro aktuální CD, vymazání cache, restart služeb a tlačítko **Aktualizovat** z GitHubu.
+- **Nastavení:** úprava `.env` konfigurace (I2C sběrnice/adresa, jas displeje, noční útlum, `400 kHz` I2C Fast Mode, API URL, mechanika, `DISCOGS_TOKEN`, výběr IR zařízení).
+- **IR ovladač:** živé zachytávání stisknutých tlačítek a správa mapování (`ir_keymap.json`).
 
 ---
 
@@ -63,6 +68,7 @@ OLED_I2C_FAST_MODE=0
 OLED_CONTRAST=70
 OLED_PLAYBACK_DIM_SEC=15
 OLED_WEB_PORT=8090
+OLED_IPC_PORT=8091
 CDPCORE_API_URL=http://127.0.0.1:8000/status
 CD_DEVICE=/dev/sr0
 DISCOGS_TOKEN=
@@ -75,9 +81,9 @@ IR_DEVICE=
 - **`DISCOGS_TOKEN`**: volitelný token z [discogs.com/settings/developers](https://www.discogs.com/settings/developers) jako záložní zdroj obalů alb.
 - **`IR_DEVICE`**: cesta např. `/dev/input/event1` (prázdné = automatická detekce `sunxi-ir` / `gpio_ir_recv`). Tlačítko `power` přepíná standby displeje.
 
-Po ruční úpravě `.env` restartujte démona:
+Po ruční úpravě `.env` restartujte služby:
 ```bash
-sudo systemctl restart cdpcore-oled.service
+sudo systemctl restart cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service
 ```
 
 ---
@@ -96,15 +102,18 @@ sudo /opt/cdpcore-oled/update.sh main
 ## 6. Správa služeb a logy
 
 ```bash
-# Stav démona
-sudo systemctl status cdpcore-oled.service
+# Stav všech služeb
+sudo systemctl status cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service
 
-# Živé logy
+# Živé logy jednotlivých služeb
 sudo journalctl -u cdpcore-oled.service -f
+sudo journalctl -u cdpcore-oled-ir.service -f
+sudo journalctl -u cdpcore-oled-web.service -f
 
 # Testovací spuštění bootovací obrazovky
 sudo /opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/cdpcore-oled-boot.py
 
-# Výpis vstupních IR zařízení
+# Výpis vstupních IR zařízení a test IR kódů
 /opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/ir_control.py --list
+sudo /opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/ir_control.py --test
 ```
