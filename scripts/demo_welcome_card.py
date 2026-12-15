@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(APP_DIR))
 SPEC = importlib.util.spec_from_file_location("cdpcore_oled", APP_DIR / "cdpcore-oled.py")
 assert SPEC and SPEC.loader
 cdp = importlib.util.module_from_spec(SPEC)
