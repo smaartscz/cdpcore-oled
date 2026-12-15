@@ -89,6 +89,8 @@ ARTIST_SCROLL_SPEED = 15.0  # 0.5 px/frame at 30 Hz
 
 _SCROLL_CACHE_MAX = 16
 _SCROLL_CACHE: dict[tuple[str, int, int], tuple[int, int, int, Image.Image | None]] = {}
+_TEXT_BMP_CACHE_MAX = 48
+_TEXT_BMP_CACHE: dict[tuple[str, int], tuple[int, int, Image.Image]] = {}
 
 _ROW_MASK_LUT: tuple[tuple[tuple[int, ...], ...], ...] = tuple(
     tuple(
@@ -152,6 +154,33 @@ def text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -
     """Return (width, height) of rendered text."""
     bbox = draw.textbbox((0, 0), text, font=font)
     return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
+def draw_cached_text(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    font: ImageFont.ImageFont,
+) -> tuple[int, int]:
+    """Render text once into a 1-bit bitmap cache and blit it on subsequent frames."""
+    if not text:
+        return 0, 0
+    key = (text, id(font))
+    cached = _TEXT_BMP_CACHE.get(key)
+    if cached is None:
+        tw, th = text_size(draw, text, font)
+        bw = max(1, tw + 1)
+        bh = max(1, th + 2)
+        bmp = Image.new("1", (bw, bh), 0)
+        ImageDraw.Draw(bmp).text((0, 0), text, font=font, fill=1)
+        if len(_TEXT_BMP_CACHE) >= _TEXT_BMP_CACHE_MAX:
+            _TEXT_BMP_CACHE.clear()
+        cached = (tw, th, bmp)
+        _TEXT_BMP_CACHE[key] = cached
+    tw, th, bmp = cached
+    draw.bitmap((x, y), bmp, fill="white")
+    return tw, th
 
 
 def _parse_hhmm(value: str) -> int | None:
@@ -890,7 +919,7 @@ class OledDaemon:
                 atomic_write_json(self.runtime_dir / "status.json", self.get_web_status())
             except OSError:
                 pass
-        if preview_dirty and (now - self._last_preview_write >= 0.4):
+        if preview_dirty and (now - self._last_preview_write >= 1.0):
             self._last_preview_write = now
             try:
                 atomic_write_bytes(self.runtime_dir / "preview.png", self.get_preview_png())
@@ -971,7 +1000,7 @@ class OledDaemon:
                 img = self._last_frame_image
         scaled = img.resize((WIDTH * 3, HEIGHT * 3), Image.Resampling.NEAREST)
         buf = BytesIO()
-        scaled.save(buf, format="PNG")
+        scaled.save(buf, format="PNG", compress_level=1)
         return buf.getvalue()
 
     def get_web_status(self) -> dict[str, Any]:
@@ -1112,42 +1141,53 @@ class OledDaemon:
     def request_shutdown(self, _signum: int, _frame: Any) -> None:
         self.shutdown_requested = True
 
+    def _poll_api_once(self) -> None:
+        try:
+            resp = self.session.get(self.api_url, timeout=API_TIMEOUT_SEC)
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict):
+                self.status_data = data
+                self.api_ok = True
+                raw_vol = data.get("volume")
+                if raw_vol is not None:
+                    vol = max(0, min(100, int(round(float(raw_vol)))))
+                    muted = bool(data.get("muted", False))
+                    if self.last_volume is None:
+                        self.last_volume = vol
+                        self.last_muted = muted
+                    elif (
+                        (vol != self.last_volume or muted != self.last_muted)
+                        and time.monotonic() >= self.volume_overlay_until - (VOLUME_OVERLAY_SEC - 0.5)
+                    ):
+                        self.last_volume = vol
+                        self.last_muted = muted
+                        self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
+            else:
+                self.api_ok = False
+        except (requests.RequestException, ValueError):
+            self.api_ok = False
+        finally:
+            self._api_polling = False
+
+    def _start_api_poller(self) -> None:
+        if getattr(self, "_api_poller_started", False):
+            return
+        self._api_poller_started = True
+
+        def poller_loop() -> None:
+            while not self.shutdown_requested:
+                self._poll_api_once()
+                time.sleep(API_POLL_INTERVAL_SEC)
+
+        threading.Thread(target=poller_loop, daemon=True).start()
+
     def poll_api(self, now: float) -> None:
         if self._api_polling or (now - self.last_api_poll < API_POLL_INTERVAL_SEC):
             return
         self.last_api_poll = now
         self._api_polling = True
-
-        def poll_worker() -> None:
-            try:
-                resp = self.session.get(self.api_url, timeout=API_TIMEOUT_SEC)
-                resp.raise_for_status()
-                data = resp.json()
-                if isinstance(data, dict):
-                    self.status_data = data
-                    self.api_ok = True
-                    raw_vol = data.get("volume")
-                    if raw_vol is not None:
-                        vol = max(0, min(100, int(round(float(raw_vol)))))
-                        muted = bool(data.get("muted", False))
-                        if self.last_volume is None:
-                            self.last_volume = vol
-                            self.last_muted = muted
-                        elif (
-                            (vol != self.last_volume or muted != self.last_muted)
-                            and time.monotonic() >= self.volume_overlay_until - (VOLUME_OVERLAY_SEC - 0.5)
-                        ):
-                            self.last_volume = vol
-                            self.last_muted = muted
-                            self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
-                else:
-                    self.api_ok = False
-            except (requests.RequestException, ValueError):
-                self.api_ok = False
-            finally:
-                self._api_polling = False
-
-        threading.Thread(target=poll_worker, daemon=True).start()
+        self._poll_api_once()
 
     def poll_physical_disc(self, now: float, state: str, has_error: bool) -> None:
         if has_error or state not in EMPTY_API_STATES:
@@ -1664,7 +1704,7 @@ class OledDaemon:
             icon_w = draw_speaker_icon(draw, rx, y0 + 1, True)
         else:
             icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
-        draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
+        draw_cached_text(draw, rx + icon_w + 3, y0 + 1, track_label, self.font_10)
         if mode in ("stopped", "loaded"):
             top_right = "PŘIPR."
         elif self.time_display_mode == "remaining" and duration > 0:
@@ -1673,7 +1713,7 @@ class OledDaemon:
         else:
             top_right = format_mmss(position)
         rw, _ = text_size(draw, top_right, self.font_10)
-        draw.text((WIDTH - rw - 1, y0 + 1), top_right, font=self.font_10, fill="white")
+        draw_cached_text(draw, WIDTH - rw - 1, y0 + 1, top_right, self.font_10)
 
         # Right Row 2 (y0 + 13): Track title
         self._has_active_scroll = draw_scrolling_text(
@@ -1715,7 +1755,7 @@ class OledDaemon:
         if mode not in ("stopped", "loaded") and duration > 0:
             dur_label = format_mmss(duration)
             dw, _ = text_size(draw, dur_label, self.font_10)
-            draw.text((WIDTH - dw - 1, y0 + 38), dur_label, font=self.font_10, fill="white")
+            draw_cached_text(draw, WIDTH - dw - 1, y0 + 38, dur_label, self.font_10)
 
         # Bottom progress bar (y0 + 50)
         bar_x0 = ox + 1
@@ -1750,17 +1790,17 @@ class OledDaemon:
             or self._has_active_scroll
             or bool(self.status_data.get("buffering", False))
         ):
-            return 0.066
+            return 0.100
         return 0.200
 
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self.request_shutdown)
         signal.signal(signal.SIGINT, self.request_shutdown)
+        self._start_api_poller()
 
         while not self.shutdown_requested:
             now = time.monotonic()
             self._poll_ipc_events()
-            self.poll_api(now)
             raw_state = str(self.status_data.get("state") or "idle").lower()
             has_error = bool(self.status_data.get("error") or self.status_data.get("error_message"))
             self.poll_physical_disc(now, raw_state, has_error)
