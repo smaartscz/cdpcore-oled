@@ -63,6 +63,7 @@ ORBIT_INTERVAL_SEC = 45.0
 ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
 DISC_WELCOME_SEC = 4.5
+DISC_INSERT_ANIM_SEC = 3.0
 
 # Linux CD-ROM ioctl constants (<linux/cdrom.h>)
 CDROM_DRIVE_STATUS = 0x5326
@@ -361,6 +362,21 @@ def draw_disconnected_drive_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) ->
     # Diagonal slash across the drive
     draw.line((cx - 14, cy + 11, cx + 14, cy - 11), fill="black", width=4)
     draw.line((cx - 14, cy + 11, cx + 14, cy - 11), fill="white", width=2)
+
+
+def draw_inserting_disc_icon(draw: ImageDraw.ImageDraw, ox: int, y0: int, progress: float) -> None:
+    """Draw an animated CD sliding into an optical drive slot."""
+    p = max(0.0, min(1.0, progress))
+    # Ease-in-out slide from x=36 into the drive bezel at x=16
+    eased = p * p * (3.0 - 2.0 * p)
+    disc_cx = ox + int(round(35 - 19 * eased))
+    disc_cy = y0 + 28
+    draw.ellipse((disc_cx - 11, disc_cy - 11, disc_cx + 11, disc_cy + 11), outline="white", fill="black")
+    draw.ellipse((disc_cx - 3, disc_cy - 3, disc_cx + 3, disc_cy + 3), outline="white", fill="black")
+    # Drive housing drawn on top so the disc visibly disappears inside the slot
+    draw.rounded_rectangle((ox + 4, y0 + 13, ox + 25, y0 + 43), radius=2, outline="white", fill="black")
+    draw.line((ox + 23, y0 + 16, ox + 23, y0 + 40), fill="white", width=1)
+    draw.rectangle((ox + 8, y0 + 36, ox + 11, y0 + 38), fill="white")
 
 
 def draw_scrolling_text(
@@ -707,6 +723,7 @@ class OledDaemon:
 
         self.last_disc_poll = 0.0
         self.physical_disc = "unknown"
+        self.disc_inserting_until = 0.0
 
         self.idle_since: float | None = None
         self.last_idle_signature: tuple[Any, ...] | None = None
@@ -1102,7 +1119,13 @@ class OledDaemon:
         if now - self.last_disc_poll < DISC_POLL_INTERVAL_SEC:
             return
         self.last_disc_poll = now
-        self.physical_disc = check_physical_disc(self.cd_device)
+        prev = self.physical_disc
+        new_status = check_physical_disc(self.cd_device)
+        if (prev == "tray_open" and new_status in ("not_ready", "empty")) or (
+            prev in ("empty", "unknown") and new_status == "not_ready"
+        ):
+            self.disc_inserting_until = now + DISC_INSERT_ANIM_SEC
+        self.physical_disc = new_status
 
     def resolve_screen_mode(self) -> str:
         """Determine active screen mode according to priority rules."""
@@ -1129,10 +1152,10 @@ class OledDaemon:
                 return "drive_disconnected"
             if self.physical_disc == "non_audio":
                 return "non_audio"
-            if self.physical_disc == "not_ready":
-                return "loading"
             if self.physical_disc == "tray_open":
                 return "tray_open"
+            if self.physical_disc == "not_ready" or time.monotonic() < self.disc_inserting_until:
+                return "inserting"
             return "truly_empty"
 
         if raw_state in LOADING_STATES:
@@ -1437,6 +1460,14 @@ class OledDaemon:
             draw_warning_icon(draw, cx, y0 + 13)
             draw_centered_text(draw, "NEPODPOROVÁNO", y0 + 25, self.font_11_bold, cx)
             draw_centered_text(draw, "DVD / Datový disk", y0 + 39, self.font_10, cx)
+            return
+
+        if mode == "inserting":
+            phase = (now * 0.85) % 1.0
+            dots = "." * (int(now * 2) % 4)
+            draw_inserting_disc_icon(draw, ox, y0, phase)
+            draw.text((48 + ox, y0 + 14), f"Vkládám{dots}", font=self.font_11_bold, fill="white")
+            draw.text((48 + ox, y0 + 32), "Načítám disk", font=self.font_10, fill="white")
             return
 
         if mode == "loading":

@@ -327,6 +327,24 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.render(time.monotonic(), mode)
             self.assertEqual(bus.i2c_rdwr.call_count, 1)
 
+    def test_disc_insertion_animation_on_tray_close_and_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
+            daemon.api_ok = True
+            daemon.status_data = {"state": "idle"}
+            daemon.physical_disc = "tray_open"
+            now = time.monotonic()
+
+            with patch.object(cdp, "check_physical_disc", return_value="empty"):
+                daemon.poll_physical_disc(now + 5.0, "idle", False)
+            self.assertEqual(daemon.resolve_screen_mode(), "inserting")
+            daemon.render(now + 5.1, "inserting")
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
+            daemon.disc_inserting_until = 0.0
+            daemon.physical_disc = "not_ready"
+            self.assertEqual(daemon.resolve_screen_mode(), "inserting")
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:
