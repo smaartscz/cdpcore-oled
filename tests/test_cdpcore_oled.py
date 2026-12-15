@@ -303,6 +303,26 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     out = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(out["ok"])
                 self.assertEqual(ir_control.load_ir_keymap(km_path), {"0x461": "volume_up"})
+
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/backup", timeout=2) as resp:
+                    self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
+                    backup = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(backup["ir_keymap"], {"0x461": "volume_up"})
+
+                restore_req = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/backup",
+                    data=json.dumps({
+                        "config": {"OLED_CONTRAST": "95"},
+                        "ir_keymap": {"KEY_PLAYPAUSE": "play_pause"},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(restore_req, timeout=2) as resp:
+                    restored = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(restored["ok"])
+                self.assertEqual(web_ui.read_env_dict(env_path)["OLED_CONTRAST"], "95")
+                self.assertEqual(ir_control.load_ir_keymap(km_path), {"KEY_PLAYPAUSE": "play_pause"})
             finally:
                 srv.stop()
 

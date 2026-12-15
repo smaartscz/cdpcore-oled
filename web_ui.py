@@ -648,6 +648,18 @@ HTML_PAGE = r"""<!doctype html>
           <button type="submit" id="save-config-btn">Uložit nastavení</button>
         </div>
       </form>
+
+      <fieldset style="margin-block-start: 1rem;">
+        <legend>Záloha &amp; obnova konfigurace</legend>
+        <div class="field">
+          <span class="hint">Uloží nebo obnoví kompletní <code>.env</code> nastavení a <code>ir_keymap.json</code> jako jeden JSON soubor.</span>
+          <div class="actions" style="margin-block-start: 0.4rem;">
+            <a href="/api/backup" download="cdpcore-oled-backup.json"><button type="button" id="export-backup-btn">Exportovat zálohu (.json)</button></a>
+            <input type="file" id="backup-file" accept=".json,application/json" style="max-width: 280px;">
+            <button type="button" id="import-backup-btn">Obnovit ze zálohy</button>
+          </div>
+        </div>
+      </fieldset>
     </section>
 
     <section id="panel-ir" role="tabpanel" aria-labelledby="tab-ir" hidden>
@@ -859,6 +871,31 @@ HTML_PAGE = r"""<!doctype html>
         }
       } catch (_) {}
     }
+
+    document.getElementById('import-backup-btn').addEventListener('click', () => {
+      const fileInput = document.getElementById('backup-file');
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) { showBanner('Nejprve vyber JSON soubor se zálohou.', true); return; }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const payload = JSON.parse(String(reader.result || '{}'));
+          const res = await fetch('/api/backup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const out = await res.json();
+          if (!res.ok) throw new Error(out.error || 'Chyba obnovy zálohy');
+          fileInput.value = '';
+          await loadInitial();
+          showBanner(out.message || 'Záloha obnovena.');
+        } catch (err) {
+          showBanner('Neplatná záloha: ' + err.message, true);
+        }
+      };
+      reader.readAsText(file);
+    });
 
     document.getElementById('clear-cache-btn').addEventListener('click', async () => {
       try {
@@ -1358,6 +1395,22 @@ class WebConfigServer:
                     self._send_json(parent.get_status())
                     return
 
+                if self.path == "/api/backup":
+                    payload = {
+                        "version": 1,
+                        "config": read_env_dict(parent.env_path),
+                        "ir_keymap": load_ir_keymap(parent.keymap_path),
+                    }
+                    body = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="cdpcore-oled-backup.json"')
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
                 if self.path == "/api/diagnostics":
                     self._send_json(parent.get_diagnostics())
                     return
@@ -1435,6 +1488,43 @@ class WebConfigServer:
                     if extra_msg:
                         msg = f"{msg} {extra_msg}"
                     self._send_json({"ok": True, "message": msg})
+                    return
+
+                if self.path == "/api/backup":
+                    cfg_in = data.get("config")
+                    km_in = data.get("ir_keymap")
+                    if cfg_in is None and km_in is None:
+                        self._send_json({"error": "Záloha neobsahuje 'config' ani 'ir_keymap'."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    cfg_count = 0
+                    km_count = 0
+                    if cfg_in is not None:
+                        if not isinstance(cfg_in, dict):
+                            self._send_json({"error": "Pole 'config' musí být objekt."}, HTTPStatus.BAD_REQUEST)
+                            return
+                        cfg = read_env_dict(parent.env_path)
+                        for key in ENV_KEYS:
+                            if key in cfg_in and cfg_in[key] is not None:
+                                cfg[key] = str(cfg_in[key]).strip()
+                                cfg_count += 1
+                        write_env_dict(parent.env_path, cfg)
+                        parent.on_config_saved(cfg)
+                    if km_in is not None:
+                        if not isinstance(km_in, dict):
+                            self._send_json({"error": "Pole 'ir_keymap' musí být objekt."}, HTTPStatus.BAD_REQUEST)
+                            return
+                        clean = {
+                            str(k).strip(): str(v).strip()
+                            for k, v in km_in.items()
+                            if str(k).strip() and str(v).strip()
+                        }
+                        save_ir_keymap(parent.keymap_path, clean)
+                        parent.on_keymap_saved(clean or dict(DEFAULT_KEYMAP))
+                        km_count = len(clean)
+                    self._send_json({
+                        "ok": True,
+                        "message": f"Záloha obnovena ({cfg_count} položek nastavení, {km_count} IR tlačítek).",
+                    })
                     return
 
                 if self.path == "/api/ir/keymap":
