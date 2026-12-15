@@ -18,7 +18,7 @@ SPEC.loader.exec_module(cdp)
 
 
 def main() -> int:
-    daemon = cdp.OledDaemon(app_dir=APP_DIR)
+    daemon = cdp.OledDaemon()
     cached_covers = sorted(daemon.cover_cache_dir.glob("*.png"))
     disc_id = cached_covers[0].stem if cached_covers else "DEMO_DISC"
 
