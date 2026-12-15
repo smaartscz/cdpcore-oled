@@ -66,6 +66,23 @@ MANAGED_SERVICES = (
     "cdpcore-oled-web.service",
 )
 
+DEMO_SCREENS = (
+    ("pattern", "Testovací vzor (128×64)"),
+    ("playing", "Přehrávání"),
+    ("welcome", "Uvítací karta CD"),
+    ("paused", "Pauza"),
+    ("inserting", "Vkládání disku"),
+    ("loading", "Načítám CD"),
+    ("tray_open", "Otevřená mechanika"),
+    ("truly_empty", "Žádné CD"),
+    ("drive_disconnected", "Odpojená mechanika"),
+    ("non_audio", "Nepodporovaný disk"),
+    ("connecting", "Připojování k API"),
+    ("api_timeout", "Chyba spojení"),
+    ("error", "Chyba mechaniky"),
+    ("shutdown", "Vypínání (CRT animace)"),
+)
+
 IR_ACTIONS = (
     ("play_pause", "Play / Pause"),
     ("play", "Play"),
@@ -549,6 +566,9 @@ HTML_PAGE = r"""<!doctype html>
             <div class="actions" style="margin-block-start: 0.4rem;">
               <button type="button" id="clear-cache-btn">Vymazat cache</button>
               <button type="button" id="restart-svc-btn">Restartovat</button>
+              <select id="update-branch" aria-label="Větev pro aktualizaci" style="width: auto; max-width: 190px;">
+                <option value="main">main</option>
+              </select>
               <button type="button" id="update-app-btn">Aktualizovat</button>
             </div>
           </div>
@@ -735,6 +755,24 @@ HTML_PAGE = r"""<!doctype html>
       <fieldset>
         <legend>Systémová diagnostika</legend>
         <div class="actions" style="justify-content: flex-end;">
+          <select id="display-test-screen" aria-label="Obrazovka pro test displeje" style="width: auto; max-width: 220px;">
+            <option value="pattern">Testovací vzor (128×64)</option>
+            <option value="playing">Přehrávání</option>
+            <option value="welcome">Uvítací karta CD</option>
+            <option value="paused">Pauza</option>
+            <option value="inserting">Vkládání disku</option>
+            <option value="loading">Načítám CD</option>
+            <option value="tray_open">Otevřená mechanika</option>
+            <option value="truly_empty">Žádné CD</option>
+            <option value="drive_disconnected">Odpojená mechanika</option>
+            <option value="non_audio">Nepodporovaný disk</option>
+            <option value="connecting">Připojování k API</option>
+            <option value="api_timeout">Chyba spojení</option>
+            <option value="error">Chyba mechaniky</option>
+            <option value="shutdown">Vypínání (CRT animace)</option>
+          </select>
+          <button type="button" id="display-test-btn" class="secondary">Test displeje</button>
+          <a href="/api/diagnostics/report" download="cdpcore-oled-diagnostics.txt"><button type="button" id="download-diag-btn" class="secondary">Stáhnout report</button></a>
           <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
         </div>
         <div id="diag-content" class="diag-section" aria-live="polite">
@@ -872,6 +910,22 @@ HTML_PAGE = r"""<!doctype html>
         for (const [code, action] of Object.entries(data.ir_keymap || {})) {
           keymapList.appendChild(createKeymapRow(code, action));
         }
+
+        try {
+          const brRes = await fetch('/api/git/branches');
+          const brData = await brRes.json();
+          const brSelect = document.getElementById('update-branch');
+          if (brSelect && Array.isArray(brData.branches) && brData.branches.length) {
+            brSelect.replaceChildren();
+            for (const b of brData.branches) {
+              const opt = document.createElement('option');
+              opt.value = b;
+              opt.textContent = b;
+              if (b === (brData.current || 'main')) opt.selected = true;
+              brSelect.appendChild(opt);
+            }
+          }
+        } catch (_) {}
       } catch (err) {
         showBanner('Nepodařilo se načíst konfiguraci: ' + err.message, true);
       }
@@ -1079,9 +1133,14 @@ HTML_PAGE = r"""<!doctype html>
 
     document.getElementById('update-app-btn').addEventListener('click', async () => {
       const btn = document.getElementById('update-app-btn');
+      const branch = (document.getElementById('update-branch') || {}).value || 'main';
       btn.disabled = true;
       try {
-        const res = await fetch('/api/system/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const res = await fetch('/api/system/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ branch }),
+        });
         const out = await res.json();
         if (!res.ok) throw new Error(out.error || 'Chyba aktualizace');
         showBanner(out.message);
@@ -1090,6 +1149,20 @@ HTML_PAGE = r"""<!doctype html>
         showBanner(err.message, true);
         btn.disabled = false;
       }
+    });
+
+    document.getElementById('display-test-btn').addEventListener('click', async () => {
+      const screen = (document.getElementById('display-test-screen') || {}).value || 'pattern';
+      try {
+        const res = await fetch('/api/display/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ screen }),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba testu displeje');
+        showBanner(out.message);
+      } catch (err) { showBanner(err.message, true); }
     });
 
     function pillHtml(label, ok) {
@@ -1561,6 +1634,73 @@ class WebConfigServer:
                     self._send_json(parent.get_diagnostics())
                     return
 
+                if self.path == "/api/diagnostics/report":
+                    diag = parent.get_diagnostics()
+                    cfg = read_env_dict(parent.env_path)
+                    if cfg.get("DISCOGS_TOKEN"):
+                        cfg["DISCOGS_TOKEN"] = "***"
+                    sections = [
+                        "=== CDPcore OLED Diagnostics Report ===",
+                        json.dumps(diag, indent=2, ensure_ascii=False),
+                        "\n=== Config (.env, masked) ===",
+                        "\n".join(f"{k}={v}" for k, v in cfg.items()),
+                    ]
+                    journalctl = shutil.which("journalctl")
+                    for svc in MANAGED_SERVICES:
+                        sections.append(f"\n=== Journal: {svc} (last 200) ===")
+                        if not journalctl:
+                            sections.append("journalctl není dostupný.")
+                            continue
+                        try:
+                            res = subprocess.run(
+                                [journalctl, "-u", svc, "-n", "200", "--no-pager"],
+                                capture_output=True,
+                                text=True,
+                                timeout=3,
+                            )
+                            sections.append(res.stdout or res.stderr or "(žádné záznamy)")
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            sections.append(f"Chyba: {exc}")
+                    body = ("\n".join(sections) + "\n").encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="cdpcore-oled-diagnostics.txt"')
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/api/git/branches":
+                    app_dir = parent.env_path.parent
+                    branches = ["main"]
+                    current = "main"
+                    git_bin = shutil.which("git")
+                    if git_bin and (app_dir / ".git").exists():
+                        try:
+                            current = subprocess.check_output(
+                                [git_bin, "-C", str(app_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+                                text=True,
+                                timeout=2,
+                            ).strip() or "main"
+                            raw_br = subprocess.check_output(
+                                [git_bin, "-C", str(app_dir), "branch", "-r", "--format=%(refname:short)"],
+                                text=True,
+                                timeout=2,
+                            )
+                            seen = {"main"}
+                            for line in raw_br.splitlines():
+                                name = line.strip()
+                                if name.startswith("origin/"):
+                                    name = name[len("origin/"):]
+                                if name and name != "HEAD" and name not in seen:
+                                    seen.add(name)
+                                    branches.append(name)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    self._send_json({"current": current, "branches": branches})
+                    return
+
                 if self.path.startswith("/api/service/logs"):
                     qs = parse_qs(urlparse(self.path).query)
                     svc = (qs.get("service") or [""])[0]
@@ -1782,20 +1922,38 @@ class WebConfigServer:
                     })
                     return
 
+                if self.path == "/api/display/test":
+                    screen = str(data.get("screen") or "pattern").strip()
+                    valid_screens = {s[0] for s in DEMO_SCREENS}
+                    if screen not in valid_screens:
+                        self._send_json({"error": "Neplatná obrazovka testu."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    send_oled_event(
+                        "display_test",
+                        {"screen": screen, "duration": 4.0},
+                        port=parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091")),
+                    )
+                    self._send_json({"ok": True, "message": f"Test displeje spuštěn: {screen} (4 s)."})
+                    return
+
                 if self.path == "/api/system/update":
                     update_script = parent.env_path.parent / "update.sh"
                     if not update_script.is_file():
                         self._send_json({"error": "Skript update.sh nenalezen."}, HTTPStatus.NOT_FOUND)
                         return
+                    branch = str(data.get("branch") or "main").strip()
+                    if not re.fullmatch(r"[A-Za-z0-9._/-]+", branch) or branch.startswith("-"):
+                        self._send_json({"error": "Neplatný název větve."}, HTTPStatus.BAD_REQUEST)
+                        return
 
                     def _run_update() -> None:
                         threading.Event().wait(0.3)
-                        subprocess.Popen(["/bin/bash", str(update_script), "main"])
+                        subprocess.Popen(["/bin/bash", str(update_script), branch])
 
                     threading.Thread(target=_run_update, daemon=True).start()
                     self._send_json({
                         "ok": True,
-                        "message": "Aktualizace z GitHubu (main) spuštěna, stránka se za ~8 s obnoví…",
+                        "message": f"Aktualizace z GitHubu ({branch}) spuštěna, stránka se za ~8 s obnoví…",
                     })
                     return
 

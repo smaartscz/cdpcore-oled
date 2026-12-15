@@ -824,6 +824,9 @@ class OledDaemon:
         self.skip_anim_start = 0.0
         self.skip_anim_until = 0.0
         self.skip_anim_dir = 1
+        self.display_test_until = 0.0
+        self.demo_screen_mode = ""
+        self.demo_screen_until = 0.0
         self._last_welcome_disc: tuple[Any, ...] | None = None
         self.disc_welcome_start = 0.0
         self.disc_welcome_until = 0.0
@@ -862,6 +865,34 @@ class OledDaemon:
                 self.apply_runtime_config(dict(os.environ))
             elif event == "reload_cover":
                 self.clear_cover_cache()
+            elif event == "display_test":
+                if self.is_asleep and not self.manual_display_off:
+                    self._wake_display()
+                screen = str(msg.get("screen") or "pattern").strip()
+                try:
+                    dur = max(1.0, min(15.0, float(msg.get("duration") or 4.0)))
+                except (TypeError, ValueError):
+                    dur = 4.0
+                now_ts = time.monotonic()
+                if screen == "shutdown":
+                    self.display_test_until = 0.0
+                    self.demo_screen_until = 0.0
+                    play_shutdown_animation(self.device, self.font_15)
+                    if not self.manual_display_off:
+                        self._wake_display()
+                elif screen == "pattern":
+                    self.demo_screen_until = 0.0
+                    self.display_test_until = now_ts + dur
+                elif screen == "welcome":
+                    self.display_test_until = 0.0
+                    self.demo_screen_mode = "playing"
+                    self.demo_screen_until = now_ts + dur
+                    self.disc_welcome_start = now_ts
+                    self.disc_welcome_until = now_ts + dur
+                else:
+                    self.display_test_until = 0.0
+                    self.demo_screen_mode = screen
+                    self.demo_screen_until = now_ts + dur
             elif event == "ir_action":
                 action = str(msg.get("action") or "")
                 if action:
@@ -1440,6 +1471,26 @@ class OledDaemon:
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
 
+        if now < self.display_test_until:
+            phase = int((self.display_test_until - now) * 2.0) % 3
+            if phase == 0:
+                draw.rectangle((0, 0, WIDTH - 1, HEIGHT - 1), fill="white")
+                draw.rectangle((14, 18, WIDTH - 15, HEIGHT - 19), fill="black")
+                draw_centered_text(draw, "OLED TEST", 22, self.font_11_bold, WIDTH // 2)
+                draw_centered_text(draw, "128x64 SH1106", 36, self.font_10, WIDTH // 2)
+            elif phase == 1:
+                for x in range(0, WIDTH, 8):
+                    draw.line((x, 0, x, HEIGHT - 1), fill="white")
+                for y in range(0, HEIGHT, 8):
+                    draw.line((0, y, WIDTH - 1, y), fill="white")
+            else:
+                draw.rectangle((0, 0, WIDTH - 1, HEIGHT - 1), outline="white", fill="black")
+                draw.line((0, 0, WIDTH - 1, HEIGHT - 1), fill="white")
+                draw.line((WIDTH - 1, 0, 0, HEIGHT - 1), fill="white")
+                draw.rectangle((28, 22, WIDTH - 29, HEIGHT - 23), outline="white", fill="black")
+                draw_centered_text(draw, "OK", 26, self.font_11_bold, WIDTH // 2)
+            return
+
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
             muted = bool(self.last_muted)
@@ -1520,7 +1571,10 @@ class OledDaemon:
 
         if mode == "error":
             cx = WIDTH // 2 + ox
-            msg = str(self.status_data.get("error_message") or self.status_data.get("error") or "")[:42]
+            raw_err = self.status_data.get("error_message") or self.status_data.get("error") or ""
+            if not raw_err and now < self.demo_screen_until:
+                raw_err = "Test chyby mechaniky"
+            msg = str(raw_err)[:42]
             line1 = msg[:21].strip()
             line2 = msg[21:42].strip()
             draw.rounded_rectangle(
@@ -1602,17 +1656,22 @@ class OledDaemon:
             return
 
         # Active player screen (playing, paused, stopped, loaded)
-        track = self.status_data.get("track") or self.status_data.get("track_number") or 0
-        total = self.status_data.get("tracks_total") or self.status_data.get("total_tracks") or 0
-        title = str(self.status_data.get("title") or self.status_data.get("track_title") or "")
-        artist = str(self.status_data.get("artist") or self.status_data.get("album") or "")
-        album = str(self.status_data.get("album") or "")
-        position = float(self.status_data.get("position") or self.status_data.get("elapsed") or 0)
-        duration = float(self.status_data.get("duration") or 0)
+        demo_active = now < self.demo_screen_until
+        track = self.status_data.get("track") or self.status_data.get("track_number") or (1 if demo_active else 0)
+        total = self.status_data.get("tracks_total") or self.status_data.get("total_tracks") or (11 if demo_active else 0)
+        title = str(self.status_data.get("title") or self.status_data.get("track_title") or ("Doomed" if demo_active else ""))
+        artist = str(self.status_data.get("artist") or self.status_data.get("album") or ("Bring Me the Horizon" if demo_active else ""))
+        album = str(self.status_data.get("album") or ("That's the Spirit" if demo_active else ""))
+        position = float(self.status_data.get("position") or self.status_data.get("elapsed") or (42 if demo_active else 0))
+        duration = float(self.status_data.get("duration") or (274 if demo_active else 0))
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
         track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
 
         disc_id = str(self.status_data.get("disc_id") or "")
+        if not disc_id and demo_active and self.cover_cache_dir.is_dir():
+            cached_pngs = sorted(self.cover_cache_dir.glob("*.png"))
+            if cached_pngs:
+                disc_id = cached_pngs[0].stem
         welcome_key = (disc_id, album, artist, int(total or 0))
         if (disc_id or album) and welcome_key != self._last_welcome_disc:
             self._last_welcome_disc = welcome_key
@@ -1790,6 +1849,7 @@ class OledDaemon:
         if (
             now < self.skip_anim_until
             or now < self.volume_overlay_until
+            or now < self.display_test_until
             or mode in ("inserting", "paused")
             or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
         ):
@@ -1819,7 +1879,10 @@ class OledDaemon:
             if mode == "powering_off":
                 break
 
-            self.update_idle_management(now, mode)
+            if now < self.demo_screen_until and self.demo_screen_mode:
+                mode = self.demo_screen_mode
+            else:
+                self.update_idle_management(now, mode)
             self._step_contrast(now)
             self.render(now, mode)
 
