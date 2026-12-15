@@ -217,6 +217,19 @@ def draw_state_icon(draw: ImageDraw.ImageDraw, state: str, x: int, y: int) -> in
     return 8
 
 
+def draw_speaker_icon(draw: ImageDraw.ImageDraw, x: int, y: int, muted: bool) -> int:
+    """Draw a 13x11 speaker icon (with X when muted) and return its width."""
+    draw.rectangle((x, y + 3, x + 2, y + 7), fill="white")
+    draw.polygon([(x + 2, y + 3), (x + 6, y), (x + 6, y + 10), (x + 2, y + 7)], fill="white")
+    if muted:
+        draw.line((x + 8, y + 2, x + 12, y + 8), fill="white", width=1)
+        draw.line((x + 8, y + 8, x + 12, y + 2), fill="white", width=1)
+    else:
+        draw.line((x + 8, y + 3, x + 8, y + 7), fill="white", width=1)
+        draw.line((x + 10, y + 1, x + 10, y + 9), fill="white", width=1)
+    return 13
+
+
 def draw_scrolling_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -675,6 +688,7 @@ class OledDaemon:
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
             muted = bool(self.last_muted)
+            is_silent = muted or vol == 0
             label = "ZTLUMENO" if muted else "HLASITOST"
             value_text = "MUTE" if muted else f"{vol} %"
             with canvas(self.device) as draw:
@@ -684,8 +698,14 @@ class OledDaemon:
                     outline="white",
                     fill="black",
                 )
-                draw_centered_text(draw, label, y0 + 5, self.font_11_bold, WIDTH // 2 + ox)
-                draw_centered_text(draw, value_text, y0 + 17, self.font_22, WIDTH // 2 + ox)
+                lw, _ = text_size(draw, label, self.font_11_bold)
+                icon_w = 13
+                gap = 4
+                total_w = icon_w + gap + lw
+                start_x = WIDTH // 2 + ox - total_w // 2
+                draw_speaker_icon(draw, start_x, y0 + 5, is_silent)
+                draw.text((start_x + icon_w + gap, y0 + 5), label, font=self.font_11_bold, fill="white")
+                draw_centered_text(draw, value_text, y0 + 18, self.font_22, WIDTH // 2 + ox)
                 bar_x0 = 14 + ox
                 bar_x1 = WIDTH - 15
                 bar_y0 = y0 + 44
