@@ -230,6 +230,19 @@ def draw_speaker_icon(draw: ImageDraw.ImageDraw, x: int, y: int, muted: bool) ->
     return 13
 
 
+def draw_large_muted_speaker(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a large 24x20 crossed-out speaker icon centered at (cx, cy)."""
+    x0 = cx - 12
+    y0 = cy - 10
+    draw.rectangle((x0, y0 + 6, x0 + 5, y0 + 14), fill="white")
+    draw.polygon(
+        [(x0 + 5, y0 + 6), (x0 + 13, y0), (x0 + 13, y0 + 20), (x0 + 5, y0 + 14)],
+        fill="white",
+    )
+    draw.line((x0 + 16, y0 + 5, x0 + 24, y0 + 15), fill="white", width=2)
+    draw.line((x0 + 16, y0 + 15, x0 + 24, y0 + 5), fill="white", width=2)
+
+
 def draw_scrolling_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -688,9 +701,6 @@ class OledDaemon:
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
             muted = bool(self.last_muted)
-            is_silent = muted or vol == 0
-            label = "ZTLUMENO" if muted else "HLASITOST"
-            value_text = "MUTE" if muted else f"{vol} %"
             with canvas(self.device) as draw:
                 draw.rounded_rectangle(
                     (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
@@ -698,23 +708,28 @@ class OledDaemon:
                     outline="white",
                     fill="black",
                 )
-                lw, _ = text_size(draw, label, self.font_11_bold)
-                icon_w = 13
-                gap = 4
-                total_w = icon_w + gap + lw
-                start_x = WIDTH // 2 + ox - total_w // 2
-                draw_speaker_icon(draw, start_x, y0 + 5, is_silent)
-                draw.text((start_x + icon_w + gap, y0 + 5), label, font=self.font_11_bold, fill="white")
-                draw_centered_text(draw, value_text, y0 + 18, self.font_22, WIDTH // 2 + ox)
-                bar_x0 = 14 + ox
-                bar_x1 = WIDTH - 15
-                bar_y0 = y0 + 44
-                bar_y1 = y0 + 49
-                draw.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline="white", fill="black")
-                if not muted and vol > 0:
-                    fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * (vol / 100.0)))
-                    if fill_x > bar_x0:
-                        draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
+                if muted:
+                    draw_large_muted_speaker(draw, WIDTH // 2 + ox, y0 + 21)
+                    draw_centered_text(draw, "ZTLUMENO", y0 + 38, self.font_10, WIDTH // 2 + ox)
+                else:
+                    label = "HLASITOST"
+                    lw, _ = text_size(draw, label, self.font_11_bold)
+                    icon_w = 13
+                    gap = 4
+                    total_w = icon_w + gap + lw
+                    start_x = WIDTH // 2 + ox - total_w // 2
+                    draw_speaker_icon(draw, start_x, y0 + 5, vol == 0)
+                    draw.text((start_x + icon_w + gap, y0 + 5), label, font=self.font_11_bold, fill="white")
+                    draw_centered_text(draw, f"{vol} %", y0 + 18, self.font_22, WIDTH // 2 + ox)
+                    bar_x0 = 14 + ox
+                    bar_x1 = WIDTH - 15
+                    bar_y0 = y0 + 44
+                    bar_y1 = y0 + 49
+                    draw.rectangle((bar_x0, bar_y0, bar_x1, bar_y1), outline="white", fill="black")
+                    if vol > 0:
+                        fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * (vol / 100.0)))
+                        if fill_x > bar_x0:
+                            draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
             return
 
         if mode == "connecting":
