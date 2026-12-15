@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import signal
@@ -608,6 +609,7 @@ class OledDaemon:
         self.empty_saver_pos = (24, 24)
         self.last_empty_move = 0.0
 
+        self.cover_cache_dir = self.app_dir / "cover_cache"
         self.cover_lock = threading.Lock()
         self.cover_key: tuple[Any, ...] | None = None
         self.cover_bitmap: Image.Image | None = None
@@ -699,22 +701,50 @@ class OledDaemon:
 
         threading.Thread(target=post_worker, daemon=True).start()
 
+    def _cover_cache_path(self, disc_id: str, artist: str, album: str, total: Any) -> Path:
+        """Build safe cache file path keyed by disc_id (or artist/album hash)."""
+        if disc_id:
+            safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
+            return self.cover_cache_dir / f"{safe}.png"
+        digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
+        return self.cover_cache_dir / f"meta_{digest}.png"
+
     def ensure_cover_for_album(
         self,
         key: tuple[Any, ...],
+        disc_id: str,
         artist: str,
         album: str,
+        total: Any,
     ) -> Image.Image | None:
-        """Return cached 1-bit cover art or trigger background fetch for new disc/album."""
+        """Return cached 1-bit cover art (memory/disk) or trigger background fetch."""
         with self.cover_lock:
             if self.cover_key == key:
                 return self.cover_bitmap
             if self.cover_fetching_key == key:
                 return None
+
+            cache_path = self._cover_cache_path(disc_id, artist, album, total)
+            if cache_path.is_file():
+                try:
+                    with Image.open(cache_path) as cached_img:
+                        bmp = cached_img.convert("1")
+                    self.cover_key = key
+                    self.cover_bitmap = bmp
+                    return bmp
+                except Exception:
+                    pass
+
             self.cover_fetching_key = key
 
         def worker() -> None:
             bmp = resolve_cover_art(self.cover_url, artist, album, self.discogs_token)
+            if bmp is not None:
+                try:
+                    self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
+                    bmp.save(cache_path, format="PNG")
+                except OSError:
+                    pass
             with self.cover_lock:
                 if self.cover_fetching_key == key:
                     self.cover_key = key
@@ -1084,8 +1114,9 @@ class OledDaemon:
             draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
             return
 
-        cover_key = (artist, album, total)
-        cover_bmp = self.ensure_cover_for_album(cover_key, artist, album)
+        disc_id = str(self.status_data.get("disc_id") or "")
+        cover_key = (disc_id, artist, album, total)
+        cover_bmp = self.ensure_cover_for_album(cover_key, disc_id, artist, album, total)
 
         scroll_key = (title, artist)
         if scroll_key != self.last_scroll_key:
