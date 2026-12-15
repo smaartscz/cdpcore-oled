@@ -111,6 +111,19 @@ def list_input_devices() -> list[tuple[str, str]]:
     return devices
 
 
+def enable_all_rc_protocols() -> None:
+    """Enable all kernel IR decoders on /sys/class/rc/rc*/protocols (like ir-keytable -p all)."""
+    for proto_path in sorted(glob.glob("/sys/class/rc/rc*/protocols")):
+        try:
+            raw = Path(proto_path).read_text(encoding="utf-8")
+            tokens = [t.strip("[]") for t in raw.split() if t.strip("[]")]
+            to_enable = [t for t in tokens if t not in ("other", "unknown", "lirc")]
+            if to_enable:
+                Path(proto_path).write_text(" ".join(f"+{t}" for t in to_enable) + "\n", encoding="utf-8")
+        except OSError:
+            continue
+
+
 def find_ir_device(configured_path: str = "") -> str | None:
     """Return configured IR device path or auto-detect Orange Pi IR receiver."""
     if configured_path:
@@ -211,6 +224,7 @@ class IrController:
         self.on_action(action)
 
     def _run_loop(self) -> None:
+        enable_all_rc_protocols()
         while not self._stop_event.is_set():
             path = find_ir_device(self.configured_path)
             if not path:
