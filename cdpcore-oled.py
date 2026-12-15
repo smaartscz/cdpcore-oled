@@ -291,8 +291,11 @@ def process_cover_bytes(content: bytes) -> Image.Image | None:
         return None
 
 
-def fetch_cover_from_url(url: str) -> Image.Image | None:
-    """Download image from URL (following redirects) and convert to 1-bit OLED art."""
+def fetch_cover_from_url(url: str) -> tuple[bool, Image.Image | None]:
+    """Download image from URL (following redirects).
+
+    Returns (downloaded_ok, 1bit_bitmap_or_none).
+    """
     try:
         resp = requests.get(
             url,
@@ -301,9 +304,9 @@ def fetch_cover_from_url(url: str) -> Image.Image | None:
             headers={"User-Agent": "cdpcore-oled/1.0"},
         )
         resp.raise_for_status()
-        return process_cover_bytes(resp.content)
+        return True, process_cover_bytes(resp.content)
     except Exception:
-        return None
+        return False, None
 
 
 def _norm_text(value: str) -> str:
@@ -353,8 +356,8 @@ def search_online_cover(artist: str, album: str) -> Image.Image | None:
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         for _score, art_url in scored:
-            bmp = fetch_cover_from_url(art_url)
-            if bmp is not None:
+            ok, bmp = fetch_cover_from_url(art_url)
+            if ok and bmp is not None:
                 return bmp
     except Exception:
         return None
@@ -362,9 +365,10 @@ def search_online_cover(artist: str, album: str) -> Image.Image | None:
 
 
 def resolve_cover_art(cover_url: str, artist: str, album: str) -> Image.Image | None:
-    """Try backend /cover first, then fall back to online search if missing/unusable."""
-    bmp = fetch_cover_from_url(cover_url)
-    if bmp is not None:
+    """Try backend /cover first; only search online if backend has no cover."""
+    downloaded_ok, bmp = fetch_cover_from_url(cover_url)
+    if downloaded_ok:
+        # Official cover exists (even if rejected as too minimalist -> CD fallback)
         return bmp
     return search_online_cover(artist, album)
 
@@ -514,6 +518,7 @@ class OledDaemon:
     def ensure_cover_for_album(
         self,
         key: tuple[Any, ...],
+        cover_url: str,
         artist: str,
         album: str,
     ) -> Image.Image | None:
@@ -526,7 +531,7 @@ class OledDaemon:
             self.cover_fetching_key = key
 
         def worker() -> None:
-            bmp = resolve_cover_art(self.cover_url, artist, album)
+            bmp = resolve_cover_art(cover_url, artist, album)
             with self.cover_lock:
                 if self.cover_fetching_key == key:
                     self.cover_key = key
@@ -730,8 +735,10 @@ class OledDaemon:
         duration = float(self.status_data.get("duration") or 0)
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
 
-        cover_key = (artist, album, total)
-        cover_bmp = self.ensure_cover_for_album(cover_key, artist, album)
+        disc_id = str(self.status_data.get("disc_id") or "")
+        cover_url = str(self.status_data.get("cover_url") or self.cover_url)
+        cover_key = (disc_id, artist, album, total)
+        cover_bmp = self.ensure_cover_for_album(cover_key, cover_url, artist, album)
 
         scroll_key = (title, artist)
         if scroll_key != self.last_scroll_key:
