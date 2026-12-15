@@ -202,6 +202,20 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             self.assertEqual(daemon.skip_anim_dir, 1)
             self.assertGreater(daemon.skip_anim_until, time.monotonic())
 
+    def test_drive_disconnected_detection_and_render(self) -> None:
+        with patch.object(cdp, "fcntl", object()), patch("os.path.exists", return_value=False):
+            self.assertEqual(cdp.check_physical_disc("/dev/sr0"), "disconnected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
+            daemon.api_ok = True
+            daemon.status_data = {"state": "idle"}
+            daemon.physical_disc = "disconnected"
+            mode = daemon.resolve_screen_mode()
+            self.assertEqual(mode, "drive_disconnected")
+            daemon.render(time.monotonic(), mode)
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:
@@ -243,6 +257,37 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     st = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(st["state"], "playing")
                     self.assertEqual(st["cache_count"], 2)
+
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/diagnostics", timeout=2) as resp:
+                    diag = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("services", diag)
+                    self.assertIn("i2c", diag)
+                    self.assertIn("cd_drive", diag)
+
+                with urllib.request.urlopen(
+                    "http://127.0.0.1:18099/api/service/logs?service=cdpcore-oled.service",
+                    timeout=2,
+                ) as resp:
+                    logs_out = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(logs_out["service"], "cdpcore-oled.service")
+                    self.assertIn("logs", logs_out)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(
+                        "http://127.0.0.1:18099/api/service/logs?service=ssh.service",
+                        timeout=2,
+                    )
+                self.assertEqual(ctx.exception.code, 400)
+
+                bad_ctl = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/service/control",
+                    data=json.dumps({"service": "ssh.service", "action": "stop"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(bad_ctl, timeout=2)
+                self.assertEqual(ctx2.exception.code, 400)
 
                 with urllib.request.urlopen("http://127.0.0.1:18099/api/preview.png?t=1", timeout=2) as resp:
                     self.assertEqual(resp.headers.get("Content-Type"), "image/png")
