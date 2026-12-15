@@ -233,7 +233,7 @@ class IrController:
                 continue
             dev_name = _read_device_name(path) or path
             try:
-                with open(path, "rb") as fh:
+                with open(path, "rb", buffering=0) as fh:
                     while not self._stop_event.is_set():
                         raw = fh.read(INPUT_EVENT_SIZE)
                         if not raw or len(raw) < INPUT_EVENT_SIZE:
@@ -276,7 +276,7 @@ def _cli() -> int:
     dev_name = _read_device_name(path) or path
     print(f"Naslouchám na {path} ({dev_name}) — mačkej tlačítka na ovladači (Ctrl+C pro konec)...")
     try:
-        with open(path, "rb") as fh:
+        with open(path, "rb", buffering=0) as fh:
             while True:
                 raw = fh.read(INPUT_EVENT_SIZE)
                 if not raw or len(raw) < INPUT_EVENT_SIZE:
