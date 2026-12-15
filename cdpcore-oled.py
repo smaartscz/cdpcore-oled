@@ -46,6 +46,7 @@ DISC_POLL_INTERVAL_SEC = 1.5
 DEFAULT_CONTRAST_NORMAL = 70
 CONTRAST_DIM = 15
 DIM_TIMEOUT_SEC = 30.0
+PLAYBACK_DIM_TIMEOUT_SEC = 15.0
 SLEEP_TIMEOUT_SEC = 300.0
 CONNECT_SLEEP_TIMEOUT_SEC = 120.0
 ORBIT_INTERVAL_SEC = 45.0
@@ -592,6 +593,11 @@ class OledDaemon:
         self.last_idle_signature: tuple[Any, ...] | None = None
         self.is_dimmed = False
         self.is_asleep = False
+        self._current_contrast = float(self.contrast_normal)
+        self._target_contrast = self.contrast_normal
+        self._last_contrast_step = time.monotonic()
+        self.last_playback_activity = time.monotonic()
+        self._last_playback_track: Any = None
         self._last_frame_bytes: bytes | None = None
         self._last_pages: list[bytes | None] = [None] * 8
 
@@ -638,7 +644,7 @@ class OledDaemon:
             try:
                 self.contrast_normal = max(1, min(255, int(cfg["OLED_CONTRAST"])))
                 if not self.is_dimmed and not self.is_asleep:
-                    self.device.contrast(self.contrast_normal)
+                    self._target_contrast = self.contrast_normal
             except ValueError:
                 pass
         if "DISCOGS_TOKEN" in cfg:
@@ -654,6 +660,7 @@ class OledDaemon:
 
     def handle_ir_action(self, action: str) -> None:
         """Translate mapped IR remote action into CDPcore API request."""
+        self.last_playback_activity = time.monotonic()
         if action == "power":
             self.shutdown_requested = True
             return
@@ -802,16 +809,51 @@ class OledDaemon:
             return raw_state
         return "truly_empty"
 
+    def _step_contrast(self, now: float) -> None:
+        """Smoothly ramp OLED contrast toward _target_contrast without blocking."""
+        dt = max(0.0, min(0.2, now - self._last_contrast_step))
+        self._last_contrast_step = now
+        if self.is_asleep:
+            return
+        cur_int = int(round(self._current_contrast))
+        if cur_int == self._target_contrast:
+            return
+        step = 180.0 * dt  # ~0.3 s for full 70 <-> 15 fade
+        if self._current_contrast < self._target_contrast:
+            self._current_contrast = min(float(self._target_contrast), self._current_contrast + step)
+        else:
+            self._current_contrast = max(float(self._target_contrast), self._current_contrast - step)
+        new_int = int(round(self._current_contrast))
+        if new_int != cur_int:
+            self.device.contrast(new_int)
+
+    def _wake_display(self) -> None:
+        self._last_frame_bytes = None
+        self._last_pages = [None] * 8
+        self._current_contrast = 0.0
+        self.device.contrast(0)
+        self.device.show()
+        self.is_asleep = False
+        self._target_contrast = self.contrast_normal
+
     def update_idle_management(self, now: float, mode: str) -> None:
-        """Handle 30 s dim and 300 s sleep for inactive states."""
+        """Handle smooth dim, playback night dim (15s), and sleep timeouts."""
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
-                self._last_frame_bytes = None
-                self._last_pages = [None] * 8
-                self.device.show()
-                self.is_asleep = False
-            if self.is_dimmed:
-                self.device.contrast(self.contrast_normal)
+                self._wake_display()
+            track = self.status_data.get("track") or self.status_data.get("track_number")
+            if track != self._last_playback_track:
+                self._last_playback_track = track
+                self.last_playback_activity = now
+            if mode == "playing" and now >= self.volume_overlay_until and now >= self.skip_anim_until:
+                if now - self.last_playback_activity >= PLAYBACK_DIM_TIMEOUT_SEC:
+                    self._target_contrast = max(20, int(round(self.contrast_normal * 0.55)))
+                    self.is_dimmed = True
+                else:
+                    self._target_contrast = self.contrast_normal
+                    self.is_dimmed = False
+            else:
+                self._target_contrast = self.contrast_normal
                 self.is_dimmed = False
             self.idle_since = None
             self.last_idle_signature = None
@@ -833,12 +875,9 @@ class OledDaemon:
             self.last_idle_signature = sig
             self.idle_since = now
             if self.is_asleep:
-                self._last_frame_bytes = None
-                self._last_pages = [None] * 8
-                self.device.show()
-                self.is_asleep = False
-            if self.is_dimmed:
-                self.device.contrast(self.contrast_normal)
+                self._wake_display()
+            else:
+                self._target_contrast = self.contrast_normal
                 self.is_dimmed = False
             return
 
@@ -857,7 +896,7 @@ class OledDaemon:
                 self.is_asleep = True
         elif idle_elapsed >= DIM_TIMEOUT_SEC:
             if not self.is_dimmed:
-                self.device.contrast(CONTRAST_DIM)
+                self._target_contrast = CONTRAST_DIM
                 self.is_dimmed = True
 
     def current_orbit(self, now: float, mode: str) -> tuple[int, int]:
@@ -1076,10 +1115,14 @@ class OledDaemon:
                 cd_angle,
             )
 
-        # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or PŘIPR.)
+        # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or BUF / PŘIPR.)
+        buffering = bool(self.status_data.get("buffering", False))
         icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
         draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
-        if mode in ("stopped", "loaded"):
+        if buffering:
+            dots = "." * (int(now * 3) % 4)
+            top_right = f"BUF{dots}"
+        elif mode in ("stopped", "loaded"):
             top_right = "PŘIPR."
         else:
             top_right = format_mmss(position)
@@ -1136,7 +1179,11 @@ class OledDaemon:
         draw.line((bar_x1, bar_y - 2, bar_x1, bar_y + 2), fill="white")
         for dx in range(bar_x0 + 2, bar_x1 - 1, 3):
             draw.point((dx, bar_y), fill="white")
-        if duration > 0:
+        if buffering:
+            span = max(8, (bar_x1 - bar_x0) // 5)
+            pos_px = bar_x0 + int((now * 60) % max(1, (bar_x1 - bar_x0 - span)))
+            draw.rectangle((pos_px, bar_y - 1, pos_px + span, bar_y + 1), fill="white")
+        elif duration > 0:
             ratio = max(0.0, min(1.0, position / duration))
             fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * ratio))
             if fill_x > bar_x0:
@@ -1158,6 +1205,7 @@ class OledDaemon:
                 break
 
             self.update_idle_management(now, mode)
+            self._step_contrast(now)
             self.render(now, mode)
 
             elapsed = time.monotonic() - now
