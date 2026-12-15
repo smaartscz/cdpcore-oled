@@ -19,7 +19,7 @@ FADE_IN_SEC = 0.6
 HOLD_SEC = 0.8
 FADE_OUT_SEC = 0.4
 MAX_CONTRAST = 140
-DEFAULT_CONTRAST = 110
+DEFAULT_CONTRAST = 70
 
 
 def load_env_file(env_path: Path) -> None:
@@ -86,6 +86,10 @@ def main() -> int:
 
     i2c_port = int(os.environ.get("OLED_I2C_PORT", "1"))
     i2c_addr = parse_i2c_address(os.environ.get("OLED_I2C_ADDRESS", "0x3C"))
+    default_contrast = max(
+        1,
+        min(255, int(os.environ.get("OLED_CONTRAST", str(DEFAULT_CONTRAST)))),
+    )
 
     serial = i2c(port=i2c_port, address=i2c_addr)
     device = sh1106(serial, width=128, height=64)
@@ -100,7 +104,7 @@ def main() -> int:
     animate_contrast(device, MAX_CONTRAST, 0, FADE_OUT_SEC)
 
     device.clear()
-    device.contrast(DEFAULT_CONTRAST)
+    device.contrast(default_contrast)
     return 0
 
 
