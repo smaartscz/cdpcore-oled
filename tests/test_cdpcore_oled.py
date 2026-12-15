@@ -202,6 +202,30 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             self.assertEqual(daemon.skip_anim_dir, 1)
             self.assertGreater(daemon.skip_anim_until, time.monotonic())
 
+    def test_idle_auto_sleep_and_wake(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, dev, _bus = make_daemon(Path(tmp), self, OLED_IDLE_SLEEP_SEC="60")
+            daemon.api_ok = True
+            daemon.status_data = {"state": "idle"}
+            now = time.monotonic()
+
+            daemon.update_idle_management(now, "truly_empty")
+            self.assertFalse(daemon.is_asleep)
+
+            daemon.update_idle_management(now + 61.0, "truly_empty")
+            self.assertTrue(daemon.is_asleep)
+            dev.hide.assert_called()
+
+            # Non-power IR action wakes auto-slept display
+            daemon._apply_ir_visual("volume_up", volume=55)
+            self.assertFalse(daemon.is_asleep)
+
+            # Setting OLED_IDLE_SLEEP_SEC=0 disables auto-sleep
+            daemon.apply_runtime_config({"OLED_IDLE_SLEEP_SEC": "0"})
+            daemon.update_idle_management(now + 100.0, "truly_empty")
+            daemon.update_idle_management(now + 1000.0, "truly_empty")
+            self.assertFalse(daemon.is_asleep)
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:
