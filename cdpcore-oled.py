@@ -66,6 +66,7 @@ CDS_AUDIO = 100
 COVER_BOX_SIZE = 38
 COVER_IMG_SIZE = 36
 COVER_TIMEOUT_SEC = 4.0
+MAX_CACHED_COVERS = 200
 VOLUME_OVERLAY_SEC = 3.0
 SKIP_ANIM_SEC = 0.6
 
@@ -709,6 +710,18 @@ class OledDaemon:
         digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
         return self.cover_cache_dir / f"meta_{digest}.png"
 
+    def _prune_cover_cache(self) -> None:
+        """Keep at most MAX_CACHED_COVERS files in cover_cache/ (LRU by mtime)."""
+        try:
+            files = sorted(
+                self.cover_cache_dir.glob("*.png"),
+                key=lambda p: p.stat().st_mtime,
+            )
+            for old in files[: max(0, len(files) - MAX_CACHED_COVERS)]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def ensure_cover_for_album(
         self,
         key: tuple[Any, ...],
@@ -729,6 +742,7 @@ class OledDaemon:
                 try:
                     with Image.open(cache_path) as cached_img:
                         bmp = cached_img.convert("1")
+                    os.utime(cache_path, None)
                     self.cover_key = key
                     self.cover_bitmap = bmp
                     return bmp
@@ -743,6 +757,7 @@ class OledDaemon:
                 try:
                     self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
                     bmp.save(cache_path, format="PNG")
+                    self._prune_cover_cache()
                 except OSError:
                     pass
             with self.cover_lock:
