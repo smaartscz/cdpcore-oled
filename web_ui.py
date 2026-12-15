@@ -381,57 +381,119 @@ HTML_PAGE = r"""<!doctype html>
       padding-block: 0.25rem;
     }
 
-    .diag-grid {
+    .diag-section {
+      margin-block-start: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .diag-cards {
       display: grid;
-      grid-template-columns: minmax(120px, auto) 1fr;
-      gap: 0.45rem 0.9rem;
-      align-items: center;
-      margin-block-start: 0.65rem;
-      font-size: 0.92rem;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 0.55rem;
+    }
+
+    .diag-card {
+      padding: 0.55rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+
+    .diag-card.wide {
+      grid-column: 1 / -1;
     }
 
     .diag-label {
       color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .diag-value {
+      font-size: 0.92rem;
       font-weight: 500;
+      word-break: break-word;
     }
 
     .pill {
-      display: inline-block;
-      padding: 0.12rem 0.48rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.14rem 0.52rem;
       border-radius: 999px;
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       font-weight: 600;
       border: 1px solid var(--border);
-      margin-inline-end: 0.35rem;
     }
 
     .pill.ok { background: var(--ok-bg); }
     .pill.err { background: var(--err-bg); }
 
+    .svc-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      display: inline-block;
+    }
+    .pill.ok .svc-dot { background: #22c55e; }
+    .pill.err .svc-dot { background: #ef4444; }
+
     .svc-list {
       display: flex;
       flex-direction: column;
-      gap: 0.4rem;
+      gap: 0.45rem;
     }
 
     .svc-row {
       display: flex;
       flex-wrap: wrap;
+      justify-content: space-between;
       align-items: center;
-      gap: 0.35rem;
+      gap: 0.5rem;
+      padding: 0.5rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    .svc-info {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 600;
+      font-size: 0.9rem;
+    }
+
+    .svc-actions {
+      display: inline-flex;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--border);
     }
 
     .svc-btn {
-      padding: 0.2rem 0.5rem;
+      padding: 0.25rem 0.58rem;
       font-size: 0.78rem;
-      border-radius: 6px;
-      border: 1px solid var(--border);
+      font-weight: 500;
+      border: 0;
+      border-inline-start: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
       cursor: pointer;
     }
 
+    .svc-btn:first-child { border-inline-start: 0; }
     .svc-btn:hover { background: var(--bg); }
+    .svc-btn.danger:hover { background: var(--err-bg); }
+    .svc-btn.primary { font-weight: 600; color: var(--brand); }
 
     .log-box {
       margin-block-start: 0.75rem;
@@ -848,7 +910,7 @@ HTML_PAGE = r"""<!doctype html>
 
     function pillHtml(label, ok) {
       const cls = ok === true ? 'ok' : (ok === false ? 'err' : '');
-      return `<span class="pill ${cls}">${label}</span>`;
+      return `<span class="pill ${cls}"><span class="svc-dot"></span>${label}</span>`;
     }
 
     let activeLogService = '';
@@ -892,19 +954,28 @@ HTML_PAGE = r"""<!doctype html>
 
     async function loadDiagnostics() {
       const box = document.getElementById('diag-content');
-      box.innerHTML = '<span class="diag-label">Načítám…</span><span></span>';
+      box.className = 'diag-section';
+      box.innerHTML = '<div class="diag-card"><span class="diag-label">Stav</span><span class="diag-value">Načítám…</span></div>';
       try {
         const res = await fetch('/api/diagnostics');
         const d = await res.json();
+        const svcLabels = {
+          'cdpcore-oled.service': 'OLED Displej',
+          'cdpcore-oled-ir.service': 'IR Ovladač',
+          'cdpcore-oled-web.service': 'WebGUI',
+        };
         const svcHtml = '<div class="svc-list">' + Object.entries(d.services || {})
           .map(([name, st]) => {
-            const shortName = name.replace('cdpcore-', '').replace('.service', '');
-            const badge = pillHtml(`${shortName}: ${st}`, st === 'active' ? true : (st === 'unknown' ? null : false));
-            return `<div class="svc-row">${badge}`
+            const label = svcLabels[name] || name;
+            const badge = pillHtml(st, st === 'active' ? true : (st === 'unknown' ? null : false));
+            return `<div class="svc-row">`
+              + `<div class="svc-info"><span>${label}</span>${badge}</div>`
+              + `<div class="svc-actions">`
               + `<button type="button" class="svc-btn" data-svc="${name}" data-act="start">Start</button>`
-              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="stop">Stop</button>`
+              + `<button type="button" class="svc-btn danger" data-svc="${name}" data-act="stop">Stop</button>`
               + `<button type="button" class="svc-btn" data-svc="${name}" data-act="restart">Restart</button>`
-              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="logs">Logy</button></div>`;
+              + `<button type="button" class="svc-btn primary" data-svc="${name}" data-act="logs">Logy</button>`
+              + `</div></div>`;
           })
           .join('') + '</div>';
         const drive = d.cd_drive || {};
@@ -913,14 +984,13 @@ HTML_PAGE = r"""<!doctype html>
         const i2cText = i2c.freq_hz ? `i2c-${i2c.port} (${Math.round(i2c.freq_hz / 1000)} kHz)` : `i2c-${i2c.port ?? '?'} (výchozí / 100 kHz)`;
         const devs = (d.input_devices || []).map(([path, name]) => `${name || path} (${path})`).join(', ') || 'žádné';
         const tempText = (d.soc_temp_c !== null && d.soc_temp_c !== undefined) ? `${d.soc_temp_c} °C` : '—';
-        box.innerHTML = [
-          `<span class="diag-label">Služby</span><div>${svcHtml || '—'}</div>`,
-          `<span class="diag-label">Verze</span><span><code>${d.git_version || '—'}</code></span>`,
-          `<span class="diag-label">Teplota SoC</span><span>${tempText}</span>`,
-          `<span class="diag-label">I2C sběrnice</span><span>${i2cText}</span>`,
-          `<span class="diag-label">CD mechanika</span><span>${driveHtml}</span>`,
-          `<span class="diag-label">IR vstupy</span><span>${devs}</span>`,
-        ].join('');
+        box.innerHTML = svcHtml + '<div class="diag-cards">'
+          + `<div class="diag-card"><span class="diag-label">Verze</span><span class="diag-value"><code>${d.git_version || '—'}</code></span></div>`
+          + `<div class="diag-card"><span class="diag-label">Teplota SoC</span><span class="diag-value">${tempText}</span></div>`
+          + `<div class="diag-card"><span class="diag-label">I2C sběrnice</span><span class="diag-value">${i2cText}</span></div>`
+          + `<div class="diag-card"><span class="diag-label">CD mechanika</span><span class="diag-value">${driveHtml}</span></div>`
+          + `<div class="diag-card wide"><span class="diag-label">IR vstupy</span><span class="diag-value">${devs}</span></div>`
+          + '</div>';
         box.querySelectorAll('.svc-btn').forEach(btn => {
           btn.addEventListener('click', () => {
             const svc = btn.dataset.svc;
@@ -930,7 +1000,7 @@ HTML_PAGE = r"""<!doctype html>
           });
         });
       } catch (err) {
-        box.innerHTML = `<span class="diag-label">Chyba</span><span>${err.message}</span>`;
+        box.innerHTML = `<div class="diag-card"><span class="diag-label">Chyba</span><span class="diag-value">${err.message}</span></div>`;
       }
     }
 
