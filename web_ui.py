@@ -324,6 +324,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="actions">
         <button type="button" id="clear-cache-btn">Vymazat cache obalů</button>
         <button type="button" id="restart-svc-btn">Restartovat OLED službu</button>
+        <button type="button" id="update-app-btn">Aktualizovat z GitHubu</button>
       </div>
     </fieldset>
 
@@ -632,6 +633,21 @@ HTML_PAGE = r"""<!doctype html>
         if (!res.ok) throw new Error(out.error || 'Chyba');
         showBanner(out.message);
       } catch (err) { showBanner(err.message, true); }
+    });
+
+    document.getElementById('update-app-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('update-app-btn');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/system/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba aktualizace');
+        showBanner(out.message);
+        setTimeout(() => location.reload(), 8000);
+      } catch (err) {
+        showBanner(err.message, true);
+        btn.disabled = false;
+      }
     });
 
     setInterval(refreshStatus, 2000);
@@ -977,6 +993,23 @@ class WebConfigServer:
                     self._send_json({
                         "ok": True,
                         "message": "Služba cdpcore-oled.service se restartuje…",
+                    })
+                    return
+
+                if self.path == "/api/system/update":
+                    update_script = parent.env_path.parent / "update.sh"
+                    if not update_script.is_file():
+                        self._send_json({"error": "Skript update.sh nenalezen."}, HTTPStatus.NOT_FOUND)
+                        return
+
+                    def _run_update() -> None:
+                        threading.Event().wait(0.3)
+                        subprocess.Popen(["/bin/bash", str(update_script), "main"])
+
+                    threading.Thread(target=_run_update, daemon=True).start()
+                    self._send_json({
+                        "ok": True,
+                        "message": "Aktualizace z GitHubu (main) spuštěna, stránka se za ~8 s obnoví…",
                     })
                     return
 
