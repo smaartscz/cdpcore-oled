@@ -317,8 +317,8 @@ class IrDaemon:
     def handle_action(self, action: str) -> None:
         """Send command to CDPcore API and notify OLED daemon immediately."""
         status = read_json_safe(self.runtime_dir / "status.json")
-        if action == "power":
-            send_oled_event("ir_action", {"action": "power"}, port=self.ipc_port)
+        if action in ("power", "toggle_time"):
+            send_oled_event("ir_action", {"action": action}, port=self.ipc_port)
             return
 
         endpoint = action

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 import unicodedata
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -60,6 +62,7 @@ CONNECT_ERROR_TIMEOUT_SEC = 20.0
 ORBIT_INTERVAL_SEC = 45.0
 ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
+DISC_WELCOME_SEC = 4.5
 
 # Linux CD-ROM ioctl constants (<linux/cdrom.h>)
 CDROM_DRIVE_STATUS = 0x5326
@@ -89,6 +92,7 @@ INACTIVE_STATES = frozenset({
     "connecting",
     "api_timeout",
     "error",
+    "drive_disconnected",
     "truly_empty",
     "non_audio",
     "tray_open",
@@ -138,6 +142,32 @@ def text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -
     return bbox[2] - bbox[0], bbox[3] - bbox[1]
 
 
+def _parse_hhmm(value: str) -> int | None:
+    """Parse 'HH:MM' 24-hour clock string into minutes since midnight."""
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def is_in_night_window(now_dt: datetime, start_hhmm: str, end_hhmm: str) -> bool:
+    """Return True if now_dt falls inside [start_hhmm, end_hhmm) (supports midnight wrap)."""
+    start_m = _parse_hhmm(start_hhmm)
+    end_m = _parse_hhmm(end_hhmm)
+    if start_m is None or end_m is None or start_m == end_m:
+        return False
+    now_m = now_dt.hour * 60 + now_dt.minute
+    if start_m < end_m:
+        return start_m <= now_m < end_m
+    return now_m >= start_m or now_m < end_m
+
+
 def draw_centered_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -153,6 +183,15 @@ def draw_centered_text(
     draw.text((x, y), text, font=font, fill=fill)
 
 
+def format_track_count_cs(count: int) -> str:
+    """Format Czech track count label (1 skladba, 2-4 skladby, 5+ skladeb)."""
+    if count == 1:
+        return "1 skladba"
+    if 2 <= count <= 4:
+        return f"{count} skladby"
+    return f"{count} skladeb"
+
+
 def format_mmss(seconds: float | int | None) -> str:
     """Format seconds as MM:SS."""
     if seconds is None or seconds < 0:
@@ -165,10 +204,13 @@ def format_mmss(seconds: float | int | None) -> str:
 def check_physical_disc(cd_device: str) -> str:
     """Query Linux CD-ROM ioctl for tray/disc status.
 
-    Returns one of: 'tray_open', 'not_ready', 'audio', 'non_audio', 'empty', 'unknown'.
+    Returns one of: 'tray_open', 'not_ready', 'audio', 'non_audio', 'empty',
+    'disconnected', 'unknown'.
     """
-    if fcntl is None or not os.path.exists(cd_device):
+    if fcntl is None:
         return "unknown"
+    if not os.path.exists(cd_device):
+        return "disconnected"
 
     fd = None
     try:
@@ -184,7 +226,9 @@ def check_physical_disc(cd_device: str) -> str:
                 return "audio"
             return "non_audio"
         return "empty"
-    except OSError:
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENODEV, errno.ENXIO):
+            return "disconnected"
         return "unknown"
     finally:
         if fd is not None:
@@ -300,6 +344,23 @@ def draw_warning_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     draw.polygon([(cx, cy - 7), (cx - 9, cy + 7), (cx + 9, cy + 7)], outline="white", fill="black")
     draw.line((cx, cy - 3, cx, cy + 2), fill="white", width=1)
     draw.point((cx, cy + 4), fill="white")
+
+
+def draw_disconnected_drive_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a 28x22 crossed-out optical drive icon."""
+    # Optical drive front bezel, disc tray slot, LED and eject button
+    draw.rounded_rectangle(
+        (cx - 13, cy - 9, cx + 13, cy + 9),
+        radius=2,
+        outline="white",
+        fill="black",
+    )
+    draw.rectangle((cx - 9, cy - 5, cx + 9, cy - 2), outline="white", fill="black")
+    draw.rectangle((cx - 9, cy + 3, cx - 7, cy + 5), fill="white")
+    draw.rectangle((cx + 5, cy + 3, cx + 10, cy + 5), fill="white")
+    # Diagonal slash across the drive
+    draw.line((cx - 14, cy + 11, cx + 14, cy - 11), fill="black", width=4)
+    draw.line((cx - 14, cy + 11, cx + 14, cy - 11), fill="white", width=2)
 
 
 def draw_scrolling_text(
@@ -600,6 +661,19 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_IDLE_SLEEP_SEC", str(int(SLEEP_TIMEOUT_SEC)))),
         )
+        self.disc_welcome_sec = max(
+            0.0,
+            float(os.environ.get("OLED_DISC_WELCOME_SEC", str(DISC_WELCOME_SEC))),
+        )
+        raw_time_mode = os.environ.get("OLED_TIME_MODE", "elapsed").strip().lower()
+        self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
+        self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
+        self.night_start = os.environ.get("OLED_NIGHT_START", "22:00").strip()
+        self.night_end = os.environ.get("OLED_NIGHT_END", "07:00").strip()
+        self.night_contrast = max(
+            1,
+            min(255, int(os.environ.get("OLED_NIGHT_CONTRAST", str(CONTRAST_DIM)))),
+        )
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
@@ -667,6 +741,9 @@ class OledDaemon:
         self.skip_anim_start = 0.0
         self.skip_anim_until = 0.0
         self.skip_anim_dir = 1
+        self._last_welcome_disc: tuple[Any, ...] | None = None
+        self.disc_welcome_start = 0.0
+        self.disc_welcome_until = 0.0
         self._last_preview_write = 0.0
         self._last_status_write = 0.0
         self._ipc_sock: socket.socket | None = None
@@ -736,6 +813,9 @@ class OledDaemon:
             elif self.is_dimmed:
                 self._target_contrast = self.contrast_normal
                 self.is_dimmed = False
+        if action == "toggle_time":
+            self.time_display_mode = "remaining" if self.time_display_mode == "elapsed" else "elapsed"
+            return
         if action in ("next", "prev"):
             now = time.monotonic()
             self.skip_anim_dir = 1 if action == "next" else -1
@@ -788,6 +868,27 @@ class OledDaemon:
                     self._wake_display()
             except ValueError:
                 pass
+        if "OLED_DISC_WELCOME_SEC" in cfg:
+            try:
+                self.disc_welcome_sec = max(0.0, float(cfg["OLED_DISC_WELCOME_SEC"]))
+                if self.disc_welcome_sec == 0.0:
+                    self.disc_welcome_until = 0.0
+            except ValueError:
+                pass
+        if "OLED_TIME_MODE" in cfg:
+            raw_time_mode = str(cfg["OLED_TIME_MODE"]).strip().lower()
+            self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
+        if "OLED_NIGHT_SCHEDULE_ENABLED" in cfg:
+            self.night_schedule_enabled = str(cfg["OLED_NIGHT_SCHEDULE_ENABLED"]).strip().lower() in ("1", "true", "yes")
+        if "OLED_NIGHT_START" in cfg and _parse_hhmm(cfg["OLED_NIGHT_START"]) is not None:
+            self.night_start = cfg["OLED_NIGHT_START"].strip()
+        if "OLED_NIGHT_END" in cfg and _parse_hhmm(cfg["OLED_NIGHT_END"]) is not None:
+            self.night_end = cfg["OLED_NIGHT_END"].strip()
+        if "OLED_NIGHT_CONTRAST" in cfg:
+            try:
+                self.night_contrast = max(1, min(255, int(cfg["OLED_NIGHT_CONTRAST"])))
+            except ValueError:
+                pass
         if "DISCOGS_TOKEN" in cfg:
             self.discogs_token = cfg["DISCOGS_TOKEN"].strip()
         if "CD_DEVICE" in cfg and cfg["CD_DEVICE"].strip():
@@ -833,6 +934,8 @@ class OledDaemon:
             "disc_id": str(self.status_data.get("disc_id") or ""),
             "volume": self.last_volume,
             "muted": bool(self.last_muted),
+            "physical_disc": self.physical_disc,
+            "cd_device": self.cd_device,
             "cache_count": len(cache_files),
             "cache_bytes": cache_bytes,
         }
@@ -1022,6 +1125,8 @@ class OledDaemon:
         raw_state = str(self.status_data.get("state") or "idle").lower()
 
         if raw_state in EMPTY_API_STATES:
+            if self.physical_disc == "disconnected":
+                return "drive_disconnected"
             if self.physical_disc == "non_audio":
                 return "non_audio"
             if self.physical_disc == "not_ready":
@@ -1056,13 +1161,19 @@ class OledDaemon:
         if new_int != cur_int:
             self.device.contrast(new_int)
 
+    def _active_contrast(self) -> int:
+        """Return base contrast respecting the optional night schedule window."""
+        if self.night_schedule_enabled and is_in_night_window(datetime.now(), self.night_start, self.night_end):
+            return min(self.contrast_normal, self.night_contrast)
+        return self.contrast_normal
+
     def _wake_display(self) -> None:
         self._last_pages = [None] * 8
         self._current_contrast = 0.0
         self.device.contrast(0)
         self.device.show()
         self.is_asleep = False
-        self._target_contrast = self.contrast_normal
+        self._target_contrast = self._active_contrast()
 
     def update_idle_management(self, now: float, mode: str) -> None:
         """Handle manual standby, smooth dim, playback night dim, and sleep timeouts."""
@@ -1073,6 +1184,8 @@ class OledDaemon:
                 self.device.hide()
                 self.is_asleep = True
             return
+
+        base_contrast = self._active_contrast()
 
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
@@ -1088,13 +1201,13 @@ class OledDaemon:
                 and now >= self.skip_anim_until
             ):
                 if now - self.last_playback_activity >= self.playback_dim_sec:
-                    self._target_contrast = max(20, int(round(self.contrast_normal * 0.55)))
+                    self._target_contrast = min(base_contrast, max(20, int(round(self.contrast_normal * 0.55))))
                     self.is_dimmed = True
                 else:
-                    self._target_contrast = self.contrast_normal
+                    self._target_contrast = base_contrast
                     self.is_dimmed = False
             else:
-                self._target_contrast = self.contrast_normal
+                self._target_contrast = base_contrast
                 self.is_dimmed = False
             self.idle_since = None
             self.last_idle_signature = None
@@ -1118,7 +1231,7 @@ class OledDaemon:
             if self.is_asleep:
                 self._wake_display()
             else:
-                self._target_contrast = self.contrast_normal
+                self._target_contrast = base_contrast
                 self.is_dimmed = False
             return
 
@@ -1135,8 +1248,10 @@ class OledDaemon:
                 self.is_asleep = True
         elif idle_elapsed >= DIM_TIMEOUT_SEC:
             if not self.is_dimmed:
-                self._target_contrast = CONTRAST_DIM
+                self._target_contrast = min(base_contrast, CONTRAST_DIM)
                 self.is_dimmed = True
+        elif not self.is_dimmed:
+            self._target_contrast = base_contrast
 
     def current_orbit(self, now: float, mode: str) -> tuple[int, int]:
         """Return (ox, oy) pixel orbit offset for burn-in protection."""
@@ -1302,6 +1417,15 @@ class OledDaemon:
                 draw_centered_text(draw, line2, y0 + 39, self.font_10, cx)
             return
 
+        if mode in ("drive_disconnected", "non_audio", "tray_open"):
+            self._last_welcome_disc = None
+
+        if mode == "drive_disconnected":
+            draw_disconnected_drive_icon(draw, 22 + ox, y0 + 28)
+            draw.text((46 + ox, y0 + 14), "Mechanika", font=self.font_11_bold, fill="white")
+            draw.text((46 + ox, y0 + 30), "odpojena", font=self.font_11_bold, fill="white")
+            return
+
         if mode == "non_audio":
             cx = WIDTH // 2 + ox
             draw.rounded_rectangle(
@@ -1337,6 +1461,7 @@ class OledDaemon:
             return
 
         if mode == "truly_empty":
+            self._last_welcome_disc = None
             if now - self.last_empty_move >= EMPTY_SAVER_INTERVAL_SEC:
                 self.last_empty_move = now
                 step = int(now // EMPTY_SAVER_INTERVAL_SEC)
@@ -1358,6 +1483,14 @@ class OledDaemon:
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
         track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
 
+        disc_id = str(self.status_data.get("disc_id") or "")
+        welcome_key = (disc_id, album, artist, int(total or 0))
+        if (disc_id or album) and welcome_key != self._last_welcome_disc:
+            self._last_welcome_disc = welcome_key
+            if self.disc_welcome_sec > 0:
+                self.disc_welcome_start = now
+                self.disc_welcome_until = now + self.disc_welcome_sec
+
         if mode == "paused":
             cx = WIDTH // 2 + ox
             pulse = int(round(2.0 * math.sin(now * 3.5)))
@@ -1374,7 +1507,6 @@ class OledDaemon:
             draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
             return
 
-        disc_id = str(self.status_data.get("disc_id") or "")
         cover_key = (disc_id, artist, album, total)
         cover_bmp = self.ensure_cover_for_album(cover_key, disc_id, artist, album, total)
 
@@ -1406,6 +1538,43 @@ class OledDaemon:
                 cd_angle,
             )
 
+        if now < self.disc_welcome_until:
+            welcome_elapsed = now - self.disc_welcome_start
+            # Start scrolling almost immediately so long album/artist names are readable within 4.5s
+            fast_scroll = welcome_elapsed + 1.2
+            draw_scrolling_text(
+                draw,
+                album or artist or "Audio CD",
+                rx,
+                y0 + 2,
+                max_w,
+                self.font_11_bold,
+                fast_scroll,
+                TITLE_SCROLL_SPEED,
+            )
+            if album and artist and artist != album:
+                draw_scrolling_text(
+                    draw,
+                    artist,
+                    rx,
+                    y0 + 17,
+                    max_w,
+                    self.font_10,
+                    fast_scroll,
+                    ARTIST_SCROLL_SPEED,
+                )
+            if total:
+                draw.text((rx, y0 + 31), format_track_count_cs(int(total)), font=self.font_10, fill="white")
+            rem_ratio = max(0.0, min(1.0, (self.disc_welcome_until - now) / max(0.1, self.disc_welcome_sec)))
+            bar_x0 = ox + 1
+            bar_x1 = WIDTH - 2
+            bar_y = y0 + 50
+            draw.rectangle((bar_x0, bar_y, bar_x1, bar_y + 2), outline="white", fill="black")
+            fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * rem_ratio))
+            if fill_x > bar_x0:
+                draw.rectangle((bar_x0, bar_y, fill_x, bar_y + 2), fill="white")
+            return
+
         # Right Row 1 (y0 + 1): state icon (or muted speaker) + track/total + elapsed (or PŘIPR.)
         buffering = bool(self.status_data.get("buffering", False))
         is_muted = bool(self.last_muted) or (self.last_volume == 0)
@@ -1416,6 +1585,9 @@ class OledDaemon:
         draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
         if mode in ("stopped", "loaded"):
             top_right = "PŘIPR."
+        elif self.time_display_mode == "remaining" and duration > 0:
+            remaining = max(0.0, float(duration) - float(position))
+            top_right = f"-{format_mmss(remaining)}"
         else:
             top_right = format_mmss(position)
         rw, _ = text_size(draw, top_right, self.font_10)

@@ -50,9 +50,11 @@ Instalační skript nainstaluje systémové závislosti (`fonts-dejavu-core`, `p
 
 ## 3. WebGUI nastavení (`:8090`)
 
-Služba `cdpcore-oled-web.service` spouští WebGUI na portu `8090` (`http://<IP-zarizeni>:8090`) rozdělené do tří záložek:
-- **Přehled:** živý 3× zvětšený `128×64` náhled OLED displeje, aktuální stav přehrávače, velikost `cover_cache/` (max 200 obalů, LRU), nahrání vlastního obalu pro aktuální CD, vymazání cache, restart služeb a tlačítko **Aktualizovat** z GitHubu.
-- **Nastavení:** úprava `.env` konfigurace (I2C sběrnice/adresa, jas displeje, noční útlum, `400 kHz` I2C Fast Mode, API URL, mechanika, `DISCOGS_TOKEN`, výběr IR zařízení).
+Služba `cdpcore-oled-web.service` spouští WebGUI na portu `8090` (`http://<IP-zarizeni>:8090`) rozdělené do pěti záložek:
+- **Přehled:** živý 3× zvětšený `128×64` náhled OLED displeje, aktuální stav přehrávače (včetně upozornění na odpojenou mechaniku), velikost `cover_cache/` (max 200 obalů, LRU), nahrání vlastního obalu ze souboru nebo URL / smazání obalu aktuálního CD, vymazání cache, restart služeb a tlačítko **Aktualizovat** z GitHubu.
+- **Nastavení:** základní systémová a hardwarová `.env` konfigurace (I2C sběrnice/adresa, jas displeje, `400 kHz` I2C Fast Mode, API URL, mechanika, port WebGUI, výběr IR zařízení).
+- **Funkce:** volitelné QoL funkce (útlum při přehrávání, délka uvítací karty CD, režim zobrazení času, plánovač nočního režimu, `DISCOGS_TOKEN`) a **Záloha & obnova konfigurace** (`.env` + `ir_keymap.json` jako JSON).
+- **Diagnostika:** stav systemd služeb s akcemi **Start / Stop / Restart / Logy**, aktivní git verze, teplota SoC, rychlost I2C sběrnice, stav CD mechaniky a detekované IR vstupy.
 - **IR ovladač:** živé zachytávání stisknutých tlačítek a správa mapování (`ir_keymap.json`).
 
 ---
@@ -67,6 +69,12 @@ OLED_I2C_ADDRESS=0x3C
 OLED_I2C_FAST_MODE=0
 OLED_CONTRAST=70
 OLED_PLAYBACK_DIM_SEC=15
+OLED_DISC_WELCOME_SEC=4.5
+OLED_TIME_MODE=elapsed
+OLED_NIGHT_SCHEDULE_ENABLED=0
+OLED_NIGHT_START=22:00
+OLED_NIGHT_END=07:00
+OLED_NIGHT_CONTRAST=15
 OLED_WEB_PORT=8090
 OLED_IPC_PORT=8091
 CDPCORE_API_URL=http://127.0.0.1:8000/status
@@ -78,6 +86,9 @@ IR_DEVICE=
 
 - **`OLED_I2C_FAST_MODE=1`**: zapne `400 kHz` I2C Fast Mode (pro Armbian / DietPi / Orange Pi vyžaduje `sudo apt install device-tree-compiler` a následný `sudo reboot`).
 - **`OLED_PLAYBACK_DIM_SEC`**: po kolika sekundách přehrávání jas klesne na ~55 % (`0` = vypnuto).
+- **`OLED_DISC_WELCOME_SEC`**: jak dlouho zobrazit uvítací kartu po vložení CD (`0` = vypnuto, výchozí `4.5`).
+- **`OLED_TIME_MODE`**: `elapsed` (uplynulý čas `02:10`) nebo `remaining` (zbývající čas `-03:13`), přepínatelný i IR akcí `toggle_time`.
+- **`OLED_NIGHT_SCHEDULE_ENABLED` / `OLED_NIGHT_START` / `OLED_NIGHT_END` / `OLED_NIGHT_CONTRAST`**: časové okno (včetně přechodu přes půlnoc) pro automatické snížení jasu.
 - **`DISCOGS_TOKEN`**: volitelný token z [discogs.com/settings/developers](https://www.discogs.com/settings/developers) jako záložní zdroj obalů alb.
 - **`IR_DEVICE`**: cesta např. `/dev/input/event1` (prázdné = automatická detekce `sunxi-ir` / `gpio_ir_recv`). Tlačítko `power` přepíná standby displeje.
 

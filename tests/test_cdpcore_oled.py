@@ -226,6 +226,107 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.update_idle_management(now + 1000.0, "truly_empty")
             self.assertFalse(daemon.is_asleep)
 
+    def test_time_display_mode_toggle_and_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self, OLED_TIME_MODE="elapsed")
+            daemon.api_ok = True
+            daemon.status_data = {
+                "state": "playing",
+                "track_number": 1,
+                "tracks_total": 10,
+                "track_title": "Test Song",
+                "artist": "Test Artist",
+                "elapsed": 70,
+                "duration": 200,
+            }
+            self.assertEqual(daemon.time_display_mode, "elapsed")
+            daemon.handle_ir_action("toggle_time")
+            self.assertEqual(daemon.time_display_mode, "remaining")
+            daemon.render(time.monotonic(), "playing")
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
+            daemon.apply_runtime_config({"OLED_TIME_MODE": "elapsed"})
+            self.assertEqual(daemon.time_display_mode, "elapsed")
+
+    def test_disc_welcome_card_triggers_and_resets_on_eject(self) -> None:
+        self.assertEqual(cdp.format_track_count_cs(1), "1 skladba")
+        self.assertEqual(cdp.format_track_count_cs(3), "3 skladby")
+        self.assertEqual(cdp.format_track_count_cs(11), "11 skladeb")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
+            daemon.api_ok = True
+            daemon.status_data = {
+                "state": "playing",
+                "disc_id": "DISC_ABC",
+                "album": "Mutter",
+                "artist": "Rammstein",
+                "tracks_total": 11,
+                "track_number": 1,
+                "track_title": "Mein Herz brennt",
+                "elapsed": 5,
+                "duration": 280,
+            }
+            now = time.monotonic()
+            daemon.render(now, "playing")
+            self.assertGreater(daemon.disc_welcome_until, now)
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
+            # Ejecting/empty resets welcome memory so re-inserting triggers it again
+            daemon.status_data = {"state": "idle"}
+            daemon.render(now + 5.0, "truly_empty")
+            self.assertIsNone(daemon._last_welcome_disc)
+
+            # Setting OLED_DISC_WELCOME_SEC=0 disables welcome card
+            daemon.apply_runtime_config({"OLED_DISC_WELCOME_SEC": "0"})
+            daemon.status_data = {"state": "playing", "disc_id": "DISC_XYZ", "album": "Test", "tracks_total": 5}
+            daemon.render(now + 6.0, "playing")
+            self.assertEqual(daemon.disc_welcome_until, 0.0)
+
+    def test_night_schedule_window_and_contrast(self) -> None:
+        from datetime import datetime
+
+        # Overnight wrap 22:00 -> 07:00
+        self.assertTrue(cdp.is_in_night_window(datetime(2026, 1, 1, 23, 30), "22:00", "07:00"))
+        self.assertTrue(cdp.is_in_night_window(datetime(2026, 1, 1, 6, 59), "22:00", "07:00"))
+        self.assertFalse(cdp.is_in_night_window(datetime(2026, 1, 1, 12, 0), "22:00", "07:00"))
+        # Same-day window 13:00 -> 15:00
+        self.assertTrue(cdp.is_in_night_window(datetime(2026, 1, 1, 14, 0), "13:00", "15:00"))
+        self.assertFalse(cdp.is_in_night_window(datetime(2026, 1, 1, 15, 0), "13:00", "15:00"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(
+                Path(tmp),
+                self,
+                OLED_CONTRAST="80",
+                OLED_NIGHT_SCHEDULE_ENABLED="1",
+                OLED_NIGHT_START="22:00",
+                OLED_NIGHT_END="07:00",
+                OLED_NIGHT_CONTRAST="12",
+            )
+            daemon.api_ok = True
+            daemon.status_data = {"state": "playing", "track_number": 1}
+            with patch.object(cdp, "is_in_night_window", return_value=True):
+                daemon.update_idle_management(time.monotonic(), "playing")
+                self.assertEqual(daemon._target_contrast, 12)
+            with patch.object(cdp, "is_in_night_window", return_value=False):
+                daemon.update_idle_management(time.monotonic(), "playing")
+                self.assertEqual(daemon._target_contrast, 80)
+
+    def test_drive_disconnected_detection_and_render(self) -> None:
+        with patch.object(cdp, "fcntl", object()), patch("os.path.exists", return_value=False):
+            self.assertEqual(cdp.check_physical_disc("/dev/sr0"), "disconnected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
+            daemon.api_ok = True
+            daemon.status_data = {"state": "idle"}
+            daemon.physical_disc = "disconnected"
+            mode = daemon.resolve_screen_mode()
+            self.assertEqual(mode, "drive_disconnected")
+            daemon.render(time.monotonic(), mode)
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:
@@ -257,6 +358,8 @@ class TestIrControlAndWebUi(unittest.TestCase):
                 on_keymap_saved=lambda _km: None,
                 get_status=lambda: {"api_ok": True, "state": "playing", "cache_count": 2},
                 on_clear_cache=lambda: 2,
+                on_upload_cover=lambda raw: f"uploaded_{len(raw)}.png",
+                on_delete_current_cover=lambda: True,
                 get_preview_png=lambda: b"\x89PNG\r\n\x1a\nTEST",
             )
             # Bind ephemeral port by passing port=0 directly to ThreadingHTTPServer
@@ -267,6 +370,37 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     st = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(st["state"], "playing")
                     self.assertEqual(st["cache_count"], 2)
+
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/diagnostics", timeout=2) as resp:
+                    diag = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("services", diag)
+                    self.assertIn("i2c", diag)
+                    self.assertIn("cd_drive", diag)
+
+                with urllib.request.urlopen(
+                    "http://127.0.0.1:18099/api/service/logs?service=cdpcore-oled.service",
+                    timeout=2,
+                ) as resp:
+                    logs_out = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(logs_out["service"], "cdpcore-oled.service")
+                    self.assertIn("logs", logs_out)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(
+                        "http://127.0.0.1:18099/api/service/logs?service=ssh.service",
+                        timeout=2,
+                    )
+                self.assertEqual(ctx.exception.code, 400)
+
+                bad_ctl = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/service/control",
+                    data=json.dumps({"service": "ssh.service", "action": "stop"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(bad_ctl, timeout=2)
+                self.assertEqual(ctx2.exception.code, 400)
 
                 with urllib.request.urlopen("http://127.0.0.1:18099/api/preview.png?t=1", timeout=2) as resp:
                     self.assertEqual(resp.headers.get("Content-Type"), "image/png")
@@ -282,6 +416,69 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     out = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(out["ok"])
                 self.assertEqual(ir_control.load_ir_keymap(km_path), {"0x461": "volume_up"})
+
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/backup", timeout=2) as resp:
+                    self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
+                    backup = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(backup["ir_keymap"], {"0x461": "volume_up"})
+
+                restore_req = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/backup",
+                    data=json.dumps({
+                        "config": {"OLED_CONTRAST": "95"},
+                        "ir_keymap": {"KEY_PLAYPAUSE": "play_pause"},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(restore_req, timeout=2) as resp:
+                    restored = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(restored["ok"])
+                self.assertEqual(web_ui.read_env_dict(env_path)["OLED_CONTRAST"], "95")
+                self.assertEqual(ir_control.load_ir_keymap(km_path), {"KEY_PLAYPAUSE": "play_pause"})
+
+                bad_cover_url = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/cache/upload",
+                    data=json.dumps({"image_url": "file:///etc/passwd"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    urllib.request.urlopen(bad_cover_url, timeout=2)
+                self.assertEqual(ctx3.exception.code, 400)
+
+                real_urlopen = urllib.request.urlopen
+
+                def fake_urlopen(req_or_url, *args, **kwargs):
+                    target = getattr(req_or_url, "full_url", req_or_url)
+                    if str(target).startswith("https://example.com/"):
+                        fake_resp = MagicMock()
+                        fake_resp.__enter__.return_value = fake_resp
+                        fake_resp.read.return_value = b"FAKE_IMG"
+                        return fake_resp
+                    return real_urlopen(req_or_url, *args, **kwargs)
+
+                with patch.object(web_ui.urllib.request, "urlopen", side_effect=fake_urlopen):
+                    good_cover_url = urllib.request.Request(
+                        "http://127.0.0.1:18099/api/cache/upload",
+                        data=json.dumps({"image_url": "https://example.com/cover.png"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(good_cover_url, timeout=2) as resp:
+                        up_out = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(up_out["ok"])
+                        self.assertIn("uploaded_8.png", up_out["message"])
+
+                del_req = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/cache/delete_current",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(del_req, timeout=2) as resp:
+                    del_out = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(del_out["ok"])
             finally:
                 srv.stop()
 

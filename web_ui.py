@@ -18,11 +18,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+import urllib.request
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
 from ir_control import (
     DEFAULT_KEYMAP,
+    IR_NAME_HINTS,
+    find_ir_device,
     list_input_devices,
     load_ir_keymap,
     save_ir_keymap,
@@ -41,12 +45,24 @@ ENV_KEYS = (
     "OLED_CONTRAST",
     "OLED_PLAYBACK_DIM_SEC",
     "OLED_IDLE_SLEEP_SEC",
+    "OLED_DISC_WELCOME_SEC",
+    "OLED_TIME_MODE",
+    "OLED_NIGHT_SCHEDULE_ENABLED",
+    "OLED_NIGHT_START",
+    "OLED_NIGHT_END",
+    "OLED_NIGHT_CONTRAST",
     "OLED_WEB_PORT",
     "CDPCORE_API_URL",
     "CD_DEVICE",
     "DISCOGS_TOKEN",
     "IR_ENABLED",
     "IR_DEVICE",
+)
+
+MANAGED_SERVICES = (
+    "cdpcore-oled.service",
+    "cdpcore-oled-ir.service",
+    "cdpcore-oled-web.service",
 )
 
 IR_ACTIONS = (
@@ -62,6 +78,7 @@ IR_ACTIONS = (
     ("volume_up", "Hlasitost +"),
     ("volume_down", "Hlasitost −"),
     ("mute", "Ztlumit (Mute)"),
+    ("toggle_time", "Přepnout čas (uplynulý / zbývající)"),
     ("power", "Standby displeje (Zap/Vyp)"),
 )
 
@@ -372,6 +389,136 @@ HTML_PAGE = r"""<!doctype html>
       font-weight: 600;
       padding-block: 0.25rem;
     }
+
+    .diag-section {
+      margin-block-start: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .diag-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 0.55rem;
+    }
+
+    .diag-card {
+      padding: 0.55rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+
+    .diag-card.wide {
+      grid-column: 1 / -1;
+    }
+
+    .diag-label {
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .diag-value {
+      font-size: 0.92rem;
+      font-weight: 500;
+      word-break: break-word;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.14rem 0.52rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+    }
+
+    .pill.ok { background: var(--ok-bg); }
+    .pill.err { background: var(--err-bg); }
+
+    .svc-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      display: inline-block;
+    }
+    .pill.ok .svc-dot { background: #22c55e; }
+    .pill.err .svc-dot { background: #ef4444; }
+
+    .svc-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .svc-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.5rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    .svc-info {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 600;
+      font-size: 0.9rem;
+    }
+
+    .svc-actions {
+      display: inline-flex;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .svc-btn {
+      padding: 0.25rem 0.58rem;
+      font-size: 0.78rem;
+      font-weight: 500;
+      border: 0;
+      border-inline-start: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .svc-btn:first-child { border-inline-start: 0; }
+    .svc-btn:hover { background: var(--bg); }
+    .svc-btn.danger:hover { background: var(--err-bg); }
+    .svc-btn.primary { font-weight: 600; color: var(--brand); }
+
+    .log-box {
+      margin-block-start: 0.75rem;
+      padding: 0.65rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      line-height: 1.4;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
   </style>
 </head>
 <body>
@@ -380,10 +527,13 @@ HTML_PAGE = r"""<!doctype html>
     <p class="subtitle">Ovládání, živý náhled a konfigurace displeje a IR přijímače.</p>
 
     <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+    <div id="drive-error" class="status-banner err" role="alert" hidden></div>
 
     <nav class="tabs" role="tablist" aria-label="Sekce nastavení">
       <button type="button" class="tab-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview">Přehled</button>
       <button type="button" class="tab-btn" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings">Nastavení</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-features" aria-selected="false" aria-controls="panel-features">Funkce</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-diagnostics" aria-selected="false" aria-controls="panel-diagnostics">Diagnostika</button>
       <button type="button" class="tab-btn" role="tab" id="tab-ir" aria-selected="false" aria-controls="panel-ir">IR ovladač</button>
     </nav>
 
@@ -405,10 +555,18 @@ HTML_PAGE = r"""<!doctype html>
         <details class="cover-upload">
           <summary>Nahrát vlastní obal pro aktuální CD</summary>
           <div class="field" style="margin-block-start: 0.75rem;">
-            <label for="cover-file">Obrázek obalu (převede se na 36×36 1-bit)</label>
+            <label for="cover-file">Obrázek obalu ze souboru (převede se na 36×36 1-bit)</label>
             <div class="actions">
               <input type="file" id="cover-file" accept="image/*" style="max-width: 320px;">
               <button type="button" id="upload-cover-btn">Nahrát obal</button>
+            </div>
+          </div>
+          <div class="field" style="margin-block-start: 0.65rem;">
+            <label for="cover-url">Nebo z URL adresy obrázku</label>
+            <div class="actions">
+              <input type="url" id="cover-url" placeholder="https://example.com/cover.jpg" autocorrect="off" autocapitalize="none" spellcheck="false" style="max-width: 320px;">
+              <button type="button" id="upload-cover-url-btn">Stáhnout z URL</button>
+              <button type="button" id="delete-current-cover-btn" class="secondary">Smazat obal tohoto CD</button>
             </div>
           </div>
         </details>
@@ -437,18 +595,6 @@ HTML_PAGE = r"""<!doctype html>
             <label for="OLED_CONTRAST">Jas displeje: <strong id="contrast-val">70</strong> / 255</label>
             <input type="range" id="OLED_CONTRAST" name="OLED_CONTRAST" min="1" max="255" value="70">
           </div>
-          <div class="row-2">
-            <div class="field">
-              <label for="OLED_PLAYBACK_DIM_SEC">Útlum při přehrávání (s)</label>
-              <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-              <span class="hint">Jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
-            </div>
-            <div class="field">
-              <label for="OLED_IDLE_SLEEP_SEC">Auto-sleep při nečinnosti (s)</label>
-              <input type="text" id="OLED_IDLE_SLEEP_SEC" name="OLED_IDLE_SLEEP_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-              <span class="hint">Uspí displej v pauze/bez CD (<code>0</code> = vypnuto).</span>
-            </div>
-          </div>
           <div class="field-inline">
             <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
             <label for="OLED_I2C_FAST_MODE">I2C Fast Mode (400 kHz – rychlejší animace, vyžaduje reboot)</label>
@@ -456,7 +602,7 @@ HTML_PAGE = r"""<!doctype html>
         </fieldset>
 
         <fieldset>
-          <legend>CDPcore API, mechanika a obaly alb</legend>
+          <legend>CDPcore API &amp; mechanika</legend>
           <div class="field">
             <label for="CDPCORE_API_URL">CDPcore Status URL</label>
             <input type="url" id="CDPCORE_API_URL" name="CDPCORE_API_URL" autocorrect="off" autocapitalize="none" spellcheck="false" required>
@@ -470,11 +616,6 @@ HTML_PAGE = r"""<!doctype html>
               <label for="OLED_WEB_PORT">Port WebGUI</label>
               <input type="text" id="OLED_WEB_PORT" name="OLED_WEB_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
             </div>
-          </div>
-          <div class="field">
-            <label for="DISCOGS_TOKEN">Discogs Token (volitelné)</label>
-            <input type="password" id="DISCOGS_TOKEN" name="DISCOGS_TOKEN" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-            <span class="hint">Slouží jako záložní zdroj obalů alb (např. <em>Völkerball</em>).</span>
           </div>
         </fieldset>
 
@@ -497,6 +638,111 @@ HTML_PAGE = r"""<!doctype html>
           <button type="submit" id="save-config-btn">Uložit nastavení</button>
         </div>
       </form>
+    </section>
+
+    <section id="panel-features" role="tabpanel" aria-labelledby="tab-features" hidden>
+      <form id="features-form" aria-labelledby="features-heading">
+        <h2 id="features-heading" hidden>Volitelné funkce</h2>
+
+        <fieldset>
+          <legend>Chování displeje &amp; času</legend>
+          <div class="row-2">
+            <div class="field">
+              <label for="OLED_PLAYBACK_DIM_SEC">Útlum při přehrávání (s)</label>
+              <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <span class="hint">Jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
+            </div>
+            <div class="field">
+              <label for="OLED_DISC_WELCOME_SEC">Uvítací karta při vložení CD (s)</label>
+              <input type="text" id="OLED_DISC_WELCOME_SEC" name="OLED_DISC_WELCOME_SEC" inputmode="decimal" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <span class="hint">Doba zobrazení alba (<code>0</code> = vypnuto).</span>
+            </div>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="OLED_TIME_MODE">Zobrazení času skladby</label>
+              <select id="OLED_TIME_MODE" name="OLED_TIME_MODE">
+                <option value="elapsed">Uplynulý čas (např. 02:10)</option>
+                <option value="remaining">Zbývající čas (např. -03:13)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="OLED_IDLE_SLEEP_SEC">Auto-sleep při nečinnosti (s)</label>
+              <input type="text" id="OLED_IDLE_SLEEP_SEC" name="OLED_IDLE_SLEEP_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <span class="hint">Uspí displej v pauze/bez CD (<code>0</code> = vypnuto).</span>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Plánovač nočního režimu</legend>
+          <div class="field-inline">
+            <input type="checkbox" id="OLED_NIGHT_SCHEDULE_ENABLED" name="OLED_NIGHT_SCHEDULE_ENABLED" value="1">
+            <label for="OLED_NIGHT_SCHEDULE_ENABLED">Automaticky snížit jas v nočním okně</label>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="OLED_NIGHT_START">Od (HH:MM)</label>
+              <input type="time" id="OLED_NIGHT_START" name="OLED_NIGHT_START" required>
+            </div>
+            <div class="field">
+              <label for="OLED_NIGHT_END">Do (HH:MM)</label>
+              <input type="time" id="OLED_NIGHT_END" name="OLED_NIGHT_END" required>
+            </div>
+          </div>
+          <div class="field">
+            <label for="OLED_NIGHT_CONTRAST">Noční jas displeje (1–255)</label>
+            <input type="number" id="OLED_NIGHT_CONTRAST" name="OLED_NIGHT_CONTRAST" min="1" max="255" required>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Obaly alb (Discogs)</legend>
+          <div class="field">
+            <label for="DISCOGS_TOKEN">Discogs Token (volitelné)</label>
+            <input type="password" id="DISCOGS_TOKEN" name="DISCOGS_TOKEN" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+            <span class="hint">Slouží jako záložní zdroj obalů alb (např. <em>Völkerball</em>).</span>
+          </div>
+        </fieldset>
+
+        <div class="actions">
+          <button type="submit" id="save-features-btn">Uložit funkce</button>
+        </div>
+      </form>
+
+      <fieldset style="margin-block-start: 1rem;">
+        <legend>Záloha &amp; obnova konfigurace</legend>
+        <div class="field">
+          <span class="hint">Uloží nebo obnoví kompletní <code>.env</code> nastavení a <code>ir_keymap.json</code> jako jeden JSON soubor.</span>
+          <div class="actions" style="margin-block-start: 0.4rem;">
+            <a href="/api/backup" download="cdpcore-oled-backup.json"><button type="button" id="export-backup-btn">Exportovat zálohu (.json)</button></a>
+            <input type="file" id="backup-file" accept=".json,application/json" style="max-width: 280px;">
+            <button type="button" id="import-backup-btn">Obnovit ze zálohy</button>
+          </div>
+        </div>
+      </fieldset>
+    </section>
+
+    <section id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+      <fieldset>
+        <legend>Systémová diagnostika</legend>
+        <div class="actions" style="justify-content: flex-end;">
+          <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
+        </div>
+        <div id="diag-content" class="diag-section" aria-live="polite">
+          <div class="diag-card"><span class="diag-label">Stav</span><span class="diag-value">Načítám…</span></div>
+        </div>
+        <div id="svc-log-panel" hidden style="margin-block-start: 0.75rem;">
+          <div class="actions" style="justify-content: space-between; align-items: center;">
+            <strong id="svc-log-title" style="font-size: 0.9rem;">Logy služby</strong>
+            <div class="actions">
+              <button type="button" id="refresh-log-btn" class="svc-btn">Obnovit logy</button>
+              <button type="button" id="close-log-btn" class="svc-btn">Zavřít</button>
+            </div>
+          </div>
+          <pre id="svc-log-box" class="log-box"></pre>
+        </div>
+      </fieldset>
     </section>
 
     <section id="panel-ir" role="tabpanel" aria-labelledby="tab-ir" hidden>
@@ -532,6 +778,7 @@ HTML_PAGE = r"""<!doctype html>
           t.setAttribute('aria-selected', active ? 'true' : 'false');
           document.getElementById(t.getAttribute('aria-controls')).hidden = !active;
         }
+        if (tab.id === 'tab-diagnostics') loadDiagnostics();
       });
     }
     const configForm = document.getElementById('config-form');
@@ -622,9 +869,7 @@ HTML_PAGE = r"""<!doctype html>
       }
     }
 
-    configForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const btn = document.getElementById('save-config-btn');
+    async function submitConfigForm(btn) {
       btn.disabled = true;
       try {
         const payload = {
@@ -634,6 +879,12 @@ HTML_PAGE = r"""<!doctype html>
           OLED_CONTRAST: document.getElementById('OLED_CONTRAST').value,
           OLED_PLAYBACK_DIM_SEC: document.getElementById('OLED_PLAYBACK_DIM_SEC').value.trim(),
           OLED_IDLE_SLEEP_SEC: document.getElementById('OLED_IDLE_SLEEP_SEC').value.trim(),
+          OLED_DISC_WELCOME_SEC: document.getElementById('OLED_DISC_WELCOME_SEC').value.trim(),
+          OLED_TIME_MODE: document.getElementById('OLED_TIME_MODE').value,
+          OLED_NIGHT_SCHEDULE_ENABLED: document.getElementById('OLED_NIGHT_SCHEDULE_ENABLED').checked ? '1' : '0',
+          OLED_NIGHT_START: document.getElementById('OLED_NIGHT_START').value,
+          OLED_NIGHT_END: document.getElementById('OLED_NIGHT_END').value,
+          OLED_NIGHT_CONTRAST: document.getElementById('OLED_NIGHT_CONTRAST').value.trim(),
           OLED_WEB_PORT: document.getElementById('OLED_WEB_PORT').value.trim(),
           CDPCORE_API_URL: document.getElementById('CDPCORE_API_URL').value.trim(),
           CD_DEVICE: document.getElementById('CD_DEVICE').value.trim(),
@@ -654,6 +905,16 @@ HTML_PAGE = r"""<!doctype html>
       } finally {
         btn.disabled = false;
       }
+    }
+
+    configForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitConfigForm(document.getElementById('save-config-btn'));
+    });
+
+    document.getElementById('features-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitConfigForm(document.getElementById('save-features-btn'));
     });
 
     document.getElementById('add-row-btn').addEventListener('click', () => {
@@ -700,8 +961,40 @@ HTML_PAGE = r"""<!doctype html>
         document.getElementById('live-status').textContent = `Stav: ${stateText} | Skladba: ${trackText}`;
         const kb = ((st.cache_bytes || 0) / 1024).toFixed(1);
         document.getElementById('cache-status').textContent = `Cache obalů: ${st.cache_count || 0} položek (${kb} KB)`;
+        const driveErr = document.getElementById('drive-error');
+        if (st.physical_disc === 'disconnected') {
+          driveErr.textContent = `Mechanika není připojena (${st.cd_device || '/dev/sr0'} nenalezeno).`;
+          driveErr.hidden = false;
+        } else {
+          driveErr.hidden = true;
+        }
       } catch (_) {}
     }
+
+    document.getElementById('import-backup-btn').addEventListener('click', () => {
+      const fileInput = document.getElementById('backup-file');
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) { showBanner('Nejprve vyber JSON soubor se zálohou.', true); return; }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const payload = JSON.parse(String(reader.result || '{}'));
+          const res = await fetch('/api/backup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const out = await res.json();
+          if (!res.ok) throw new Error(out.error || 'Chyba obnovy zálohy');
+          fileInput.value = '';
+          await loadInitial();
+          showBanner(out.message || 'Záloha obnovena.');
+        } catch (err) {
+          showBanner('Neplatná záloha: ' + err.message, true);
+        }
+      };
+      reader.readAsText(file);
+    });
 
     document.getElementById('clear-cache-btn').addEventListener('click', async () => {
       try {
@@ -735,6 +1028,37 @@ HTML_PAGE = r"""<!doctype html>
       reader.readAsDataURL(file);
     });
 
+    document.getElementById('upload-cover-url-btn').addEventListener('click', async () => {
+      const urlInput = document.getElementById('cover-url');
+      const imageUrl = urlInput.value.trim();
+      if (!imageUrl) { showBanner('Zadej URL obrázku.', true); return; }
+      const btn = document.getElementById('upload-cover-url-btn');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/cache/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ image_url: imageUrl }),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba stahování');
+        showBanner(out.message);
+        urlInput.value = '';
+        refreshStatus();
+      } catch (err) { showBanner(err.message, true); }
+      finally { btn.disabled = false; }
+    });
+
+    document.getElementById('delete-current-cover-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/cache/delete_current', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba mazání');
+        showBanner(out.message);
+        refreshStatus();
+      } catch (err) { showBanner(err.message, true); }
+    });
+
     document.getElementById('restart-svc-btn').addEventListener('click', async () => {
       try {
         const res = await fetch('/api/service/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -758,6 +1082,111 @@ HTML_PAGE = r"""<!doctype html>
         btn.disabled = false;
       }
     });
+
+    function pillHtml(label, ok) {
+      const cls = ok === true ? 'ok' : (ok === false ? 'err' : '');
+      return `<span class="pill ${cls}"><span class="svc-dot"></span>${label}</span>`;
+    }
+
+    let activeLogService = '';
+
+    async function loadServiceLogs(service) {
+      activeLogService = service;
+      const panel = document.getElementById('svc-log-panel');
+      const title = document.getElementById('svc-log-title');
+      const box = document.getElementById('svc-log-box');
+      title.textContent = `Logy: ${service}`;
+      box.textContent = 'Načítám logy…';
+      panel.hidden = false;
+      try {
+        const res = await fetch(`/api/service/logs?service=${encodeURIComponent(service)}&lines=60`);
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba načítání logů');
+        box.textContent = out.logs || '(prázdné)';
+        box.scrollTop = box.scrollHeight;
+      } catch (err) {
+        box.textContent = 'Chyba: ' + err.message;
+      }
+    }
+
+    async function controlService(service, action) {
+      try {
+        const res = await fetch('/api/service/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ service, action }),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba ovládání služby');
+        showBanner(out.message);
+        if (service === 'cdpcore-oled-web.service') {
+          setTimeout(loadDiagnostics, 1500);
+        } else {
+          loadDiagnostics();
+        }
+      } catch (err) { showBanner(err.message, true); }
+    }
+
+    async function loadDiagnostics() {
+      const box = document.getElementById('diag-content');
+      box.className = 'diag-section';
+      box.innerHTML = '<div class="diag-card"><span class="diag-label">Stav</span><span class="diag-value">Načítám…</span></div>';
+      try {
+        const res = await fetch('/api/diagnostics');
+        const d = await res.json();
+        const svcLabels = {
+          'cdpcore-oled.service': 'OLED Displej',
+          'cdpcore-oled-ir.service': 'IR Ovladač',
+          'cdpcore-oled-web.service': 'WebGUI',
+        };
+        const svcHtml = '<div class="svc-list">' + Object.entries(d.services || {})
+          .map(([name, st]) => {
+            const label = svcLabels[name] || name;
+            const badge = pillHtml(st, st === 'active' ? true : (st === 'unknown' ? null : false));
+            return `<div class="svc-row">`
+              + `<div class="svc-info"><span>${label}</span>${badge}</div>`
+              + `<div class="svc-actions">`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="start">Start</button>`
+              + `<button type="button" class="svc-btn danger" data-svc="${name}" data-act="stop">Stop</button>`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="restart">Restart</button>`
+              + `<button type="button" class="svc-btn primary" data-svc="${name}" data-act="logs">Logy</button>`
+              + `</div></div>`;
+          })
+          .join('') + '</div>';
+        const drive = d.cd_drive || {};
+        const driveHtml = pillHtml(`${drive.device || '/dev/sr0'}: ${drive.present ? 'připojena' : 'nenalezena'}`, !!drive.present);
+        const i2c = d.i2c || {};
+        const i2cText = i2c.freq_hz ? `i2c-${i2c.port} (${Math.round(i2c.freq_hz / 1000)} kHz)` : `i2c-${i2c.port ?? '?'} (výchozí / 100 kHz)`;
+        const devs = (d.input_devices || []).map(([path, name]) => `${name || path} (${path})`).join(', ') || 'žádné';
+        const tempText = (d.soc_temp_c !== null && d.soc_temp_c !== undefined) ? `${d.soc_temp_c} °C` : '—';
+        box.innerHTML = svcHtml + '<div class="diag-cards">'
+          + `<div class="diag-card"><span class="diag-label">Verze</span><span class="diag-value"><code>${d.git_version || '—'}</code></span></div>`
+          + `<div class="diag-card"><span class="diag-label">Teplota SoC</span><span class="diag-value">${tempText}</span></div>`
+          + `<div class="diag-card"><span class="diag-label">I2C sběrnice</span><span class="diag-value">${i2cText}</span></div>`
+          + `<div class="diag-card"><span class="diag-label">CD mechanika</span><span class="diag-value">${driveHtml}</span></div>`
+          + `<div class="diag-card wide"><span class="diag-label">IR vstupy</span><span class="diag-value">${devs}</span></div>`
+          + '</div>';
+        box.querySelectorAll('.svc-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const svc = btn.dataset.svc;
+            const act = btn.dataset.act;
+            if (act === 'logs') loadServiceLogs(svc);
+            else controlService(svc, act);
+          });
+        });
+      } catch (err) {
+        box.innerHTML = `<div class="diag-card"><span class="diag-label">Chyba</span><span class="diag-value">${err.message}</span></div>`;
+      }
+    }
+
+    document.getElementById('refresh-log-btn').addEventListener('click', () => {
+      if (activeLogService) loadServiceLogs(activeLogService);
+    });
+    document.getElementById('close-log-btn').addEventListener('click', () => {
+      document.getElementById('svc-log-panel').hidden = true;
+    });
+
+    document.getElementById('refresh-diag-btn').addEventListener('click', loadDiagnostics);
 
     setInterval(refreshStatus, 2000);
     setInterval(() => {
@@ -798,6 +1227,12 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
         "OLED_CONTRAST": os.environ.get("OLED_CONTRAST", "70"),
         "OLED_PLAYBACK_DIM_SEC": os.environ.get("OLED_PLAYBACK_DIM_SEC", "15"),
         "OLED_IDLE_SLEEP_SEC": os.environ.get("OLED_IDLE_SLEEP_SEC", "300"),
+        "OLED_DISC_WELCOME_SEC": os.environ.get("OLED_DISC_WELCOME_SEC", "4.5"),
+        "OLED_TIME_MODE": os.environ.get("OLED_TIME_MODE", "elapsed"),
+        "OLED_NIGHT_SCHEDULE_ENABLED": os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0"),
+        "OLED_NIGHT_START": os.environ.get("OLED_NIGHT_START", "22:00"),
+        "OLED_NIGHT_END": os.environ.get("OLED_NIGHT_END", "07:00"),
+        "OLED_NIGHT_CONTRAST": os.environ.get("OLED_NIGHT_CONTRAST", "15"),
         "OLED_WEB_PORT": os.environ.get("OLED_WEB_PORT", "8090"),
         "CDPCORE_API_URL": os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status"),
         "CD_DEVICE": os.environ.get("CD_DEVICE", "/dev/sr0"),
@@ -842,6 +1277,102 @@ def _detect_boot_env() -> Path:
     )
 
 
+def _resolve_i2c_dt_path(port: int) -> str:
+    """Resolve the Linux device-tree node path for an I2C bus port."""
+    of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
+    if of_node.exists():
+        resolved = str(of_node.resolve())
+        dt_base = "/sys/firmware/devicetree/base"
+        if resolved.startswith(dt_base):
+            return resolved[len(dt_base):]
+    alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
+    if alias_file.is_file():
+        return alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+    return ""
+
+
+def collect_system_diagnostics(app_dir: Path, env_path: Path) -> dict[str, Any]:
+    """Collect service health, version, thermal, I2C, drive, and IR input diagnostics."""
+    services: dict[str, str] = {}
+    systemctl = shutil.which("systemctl")
+    for svc in MANAGED_SERVICES:
+        if not systemctl:
+            services[svc] = "unknown"
+            continue
+        try:
+            res = subprocess.run(
+                [systemctl, "is-active", svc],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            services[svc] = res.stdout.strip() or ("active" if res.returncode == 0 else "inactive")
+        except (OSError, subprocess.SubprocessError):
+            services[svc] = "unknown"
+
+    git_version = "unknown"
+    git_bin = shutil.which("git")
+    if git_bin and (app_dir / ".git").exists():
+        try:
+            branch = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+            commit = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--short", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+            git_version = f"{branch} @ {commit}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    soc_temp_c: float | None = None
+    temp_file = Path("/sys/class/thermal/thermal_zone0/temp")
+    if temp_file.is_file():
+        try:
+            soc_temp_c = round(int(temp_file.read_text(encoding="utf-8").strip()) / 1000.0, 1)
+        except (OSError, ValueError):
+            pass
+
+    cfg = read_env_dict(env_path)
+    try:
+        i2c_port = int(cfg.get("OLED_I2C_PORT", "1"))
+    except ValueError:
+        i2c_port = 1
+    freq_hz: int | None = None
+    dt_path = _resolve_i2c_dt_path(i2c_port)
+    if dt_path:
+        freq_file = Path("/proc/device-tree" + dt_path + "/clock-frequency")
+        if freq_file.is_file():
+            raw = freq_file.read_bytes()
+            if len(raw) == 4:
+                freq_hz = int.from_bytes(raw, "big")
+
+    cd_device = cfg.get("CD_DEVICE", "/dev/sr0")
+    active_ir = find_ir_device(cfg.get("IR_DEVICE", ""))
+    rc_events = {
+        f"/dev/input/{p.name}"
+        for p in Path("/sys/class/rc").glob("rc*/input*/event*")
+    }
+    ir_devices = [
+        (path, name)
+        for path, name in list_input_devices()
+        if path == active_ir
+        or path in rc_events
+        or any(hint in name.lower() for hint in IR_NAME_HINTS)
+    ]
+    return {
+        "services": services,
+        "git_version": git_version,
+        "soc_temp_c": soc_temp_c,
+        "i2c": {"port": i2c_port, "freq_hz": freq_hz},
+        "cd_drive": {"device": cd_device, "present": os.path.exists(cd_device)},
+        "input_devices": ir_devices,
+    }
+
+
 def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
     """Configure 400 kHz I2C Fast Mode in Armbian/DietPi/OrangePi or RPi boot config."""
     # 1. Raspberry Pi config.txt
@@ -869,17 +1400,7 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
             raise RuntimeError(
                 "Chybí 'dtc' (device-tree-compiler). Nainstaluj ho přes: sudo apt install device-tree-compiler"
             )
-        dt_path = ""
-        of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
-        if of_node.exists():
-            resolved = str(of_node.resolve())
-            dt_base = "/sys/firmware/devicetree/base"
-            if resolved.startswith(dt_base):
-                dt_path = resolved[len(dt_base):]
-        if not dt_path:
-            alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
-            if alias_file.is_file():
-                dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        dt_path = _resolve_i2c_dt_path(port)
         if dt_path:
             target_line = f'  fragment@0 {{\n    target-path = "{dt_path}";\n'
         else:
@@ -937,7 +1458,9 @@ class WebConfigServer:
         get_status: Callable[[], dict[str, Any]] | None = None,
         on_clear_cache: Callable[[], int] | None = None,
         on_upload_cover: Callable[[bytes], str] | None = None,
+        on_delete_current_cover: Callable[[], bool] | None = None,
         get_preview_png: Callable[[], bytes] | None = None,
+        get_diagnostics: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.port = port
         self.env_path = env_path
@@ -948,7 +1471,9 @@ class WebConfigServer:
         self.get_status = get_status or (lambda: {})
         self.on_clear_cache = on_clear_cache or (lambda: 0)
         self.on_upload_cover = on_upload_cover
+        self.on_delete_current_cover = on_delete_current_cover
         self.get_preview_png = get_preview_png
+        self.get_diagnostics = get_diagnostics or (lambda: collect_system_diagnostics(env_path.parent, env_path))
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -1006,6 +1531,54 @@ class WebConfigServer:
                     self._send_json(parent.get_status())
                     return
 
+                if self.path == "/api/backup":
+                    payload = {
+                        "version": 1,
+                        "config": read_env_dict(parent.env_path),
+                        "ir_keymap": load_ir_keymap(parent.keymap_path),
+                    }
+                    body = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="cdpcore-oled-backup.json"')
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/api/diagnostics":
+                    self._send_json(parent.get_diagnostics())
+                    return
+
+                if self.path.startswith("/api/service/logs"):
+                    qs = parse_qs(urlparse(self.path).query)
+                    svc = (qs.get("service") or [""])[0]
+                    if svc not in MANAGED_SERVICES:
+                        self._send_json({"error": "Neplatná služba."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        lines = max(10, min(200, int((qs.get("lines") or ["60"])[0])))
+                    except ValueError:
+                        lines = 60
+                    journalctl = shutil.which("journalctl")
+                    if not journalctl:
+                        self._send_json({"service": svc, "logs": "journalctl není dostupný."})
+                        return
+                    try:
+                        res = subprocess.run(
+                            [journalctl, "-u", svc, "-n", str(lines), "--no-pager"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                        )
+                        logs = res.stdout or res.stderr or "(žádné záznamy)"
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json({"service": svc, "logs": logs})
+                    return
+
                 if self.path.startswith("/api/preview.png"):
                     if parent.get_preview_png is None:
                         self._send_json({"error": "Preview unavailable"}, HTTPStatus.NOT_FOUND)
@@ -1053,6 +1626,43 @@ class WebConfigServer:
                     self._send_json({"ok": True, "message": msg})
                     return
 
+                if self.path == "/api/backup":
+                    cfg_in = data.get("config")
+                    km_in = data.get("ir_keymap")
+                    if cfg_in is None and km_in is None:
+                        self._send_json({"error": "Záloha neobsahuje 'config' ani 'ir_keymap'."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    cfg_count = 0
+                    km_count = 0
+                    if cfg_in is not None:
+                        if not isinstance(cfg_in, dict):
+                            self._send_json({"error": "Pole 'config' musí být objekt."}, HTTPStatus.BAD_REQUEST)
+                            return
+                        cfg = read_env_dict(parent.env_path)
+                        for key in ENV_KEYS:
+                            if key in cfg_in and cfg_in[key] is not None:
+                                cfg[key] = str(cfg_in[key]).strip()
+                                cfg_count += 1
+                        write_env_dict(parent.env_path, cfg)
+                        parent.on_config_saved(cfg)
+                    if km_in is not None:
+                        if not isinstance(km_in, dict):
+                            self._send_json({"error": "Pole 'ir_keymap' musí být objekt."}, HTTPStatus.BAD_REQUEST)
+                            return
+                        clean = {
+                            str(k).strip(): str(v).strip()
+                            for k, v in km_in.items()
+                            if str(k).strip() and str(v).strip()
+                        }
+                        save_ir_keymap(parent.keymap_path, clean)
+                        parent.on_keymap_saved(clean or dict(DEFAULT_KEYMAP))
+                        km_count = len(clean)
+                    self._send_json({
+                        "ok": True,
+                        "message": f"Záloha obnovena ({cfg_count} položek nastavení, {km_count} IR tlačítek).",
+                    })
+                    return
+
                 if self.path == "/api/ir/keymap":
                     clean = {
                         str(k).strip(): str(v).strip()
@@ -1079,11 +1689,23 @@ class WebConfigServer:
                     if parent.on_upload_cover is None:
                         self._send_json({"error": "Upload není podporován."}, HTTPStatus.BAD_REQUEST)
                         return
-                    b64 = str(data.get("image_base64") or "")
-                    if "," in b64:
-                        b64 = b64.split(",", 1)[1]
+                    image_url = str(data.get("image_url") or "").strip()
                     try:
-                        raw_bytes = base64.b64decode(b64, validate=True)
+                        if image_url:
+                            parsed_u = urlparse(image_url)
+                            if parsed_u.scheme not in ("http", "https") or not parsed_u.netloc:
+                                raise ValueError("Neplatná URL (povoleno jen http/https).")
+                            req = urllib.request.Request(
+                                image_url,
+                                headers={"User-Agent": "cdpcore-oled/1.0"},
+                            )
+                            with urllib.request.urlopen(req, timeout=6) as resp:
+                                raw_bytes = resp.read(10 * 1024 * 1024)
+                        else:
+                            b64 = str(data.get("image_base64") or "")
+                            if "," in b64:
+                                b64 = b64.split(",", 1)[1]
+                            raw_bytes = base64.b64decode(b64, validate=True)
                         filename = parent.on_upload_cover(raw_bytes)
                     except Exception as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -1092,6 +1714,44 @@ class WebConfigServer:
                         "ok": True,
                         "message": f"Vlastní obal uložen ({filename}).",
                     })
+                    return
+
+                if self.path == "/api/cache/delete_current":
+                    if parent.on_delete_current_cover is None:
+                        self._send_json({"error": "Mazání obalu není podporováno."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        deleted = parent.on_delete_current_cover()
+                    except Exception as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    msg = "Obal aktuálního CD byl smazán." if deleted else "Pro aktuální CD nebyl uložen žádný obal."
+                    self._send_json({"ok": True, "message": msg})
+                    return
+
+                if self.path == "/api/service/control":
+                    svc = str(data.get("service") or "")
+                    action = str(data.get("action") or "")
+                    if svc not in MANAGED_SERVICES or action not in ("start", "stop", "restart"):
+                        self._send_json({"error": "Neplatná služba nebo akce."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    systemctl = shutil.which("systemctl")
+                    if not systemctl:
+                        self._send_json({"error": "systemctl není dostupný."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if svc == "cdpcore-oled-web.service":
+                        def _ctl_web() -> None:
+                            threading.Event().wait(0.25)
+                            subprocess.Popen([systemctl, action, svc])
+
+                        threading.Thread(target=_ctl_web, daemon=True).start()
+                    else:
+                        try:
+                            subprocess.run([systemctl, action, svc], check=True, capture_output=True, text=True, timeout=5)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            self._send_json({"error": f"Akce selhala: {exc}"}, HTTPStatus.BAD_REQUEST)
+                            return
+                    self._send_json({"ok": True, "message": f"Služba {svc}: akce '{action}' provedena."})
                     return
 
                 if self.path == "/api/service/restart":
@@ -1164,6 +1824,7 @@ class WebUiDaemon:
             get_status=self.get_status,
             on_clear_cache=self.clear_cache,
             on_upload_cover=self.upload_cover,
+            on_delete_current_cover=self.delete_current_cover,
             get_preview_png=self.get_preview_png,
         )
 
@@ -1182,6 +1843,8 @@ class WebUiDaemon:
         cache_bytes = sum(p.stat().st_size for p in cache_files if p.is_file())
         st.setdefault("api_ok", False)
         st.setdefault("state", "offline")
+        st.setdefault("physical_disc", "unknown")
+        st.setdefault("cd_device", os.environ.get("CD_DEVICE", "/dev/sr0"))
         st["cache_count"] = len(cache_files)
         st["cache_bytes"] = cache_bytes
         return st
@@ -1198,7 +1861,7 @@ class WebUiDaemon:
         send_oled_event("reload_cover", port=self.ipc_port)
         return removed
 
-    def upload_cover(self, raw_bytes: bytes) -> str:
+    def _current_cover_cache_path(self) -> Path:
         st = read_json_safe(self.runtime_dir / "status.json")
         disc_id = str(st.get("disc_id") or "")
         artist = str(st.get("artist") or st.get("album") or "")
@@ -1206,7 +1869,22 @@ class WebUiDaemon:
         total = st.get("tracks_total") or 0
         if not disc_id and not artist and not album:
             raise RuntimeError("Momentálně není vložené žádné CD s metadaty.")
+        if disc_id:
+            safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
+            return self.cover_cache_dir / f"{safe}.png"
+        digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
+        return self.cover_cache_dir / f"meta_{digest}.png"
 
+    def delete_current_cover(self) -> bool:
+        cache_path = self._current_cover_cache_path()
+        if cache_path.is_file():
+            cache_path.unlink()
+            send_oled_event("reload_cover", port=self.ipc_port)
+            return True
+        return False
+
+    def upload_cover(self, raw_bytes: bytes) -> str:
+        cache_path = self._current_cover_cache_path()
         with Image.open(BytesIO(raw_bytes)) as img:
             gray = ImageOps.fit(
                 img.convert("L"),
@@ -1217,12 +1895,6 @@ class WebUiDaemon:
             bmp = gray.convert("1", dither=Image.Dither.NONE)
 
         self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
-        if disc_id:
-            safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
-            cache_path = self.cover_cache_dir / f"{safe}.png"
-        else:
-            digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
-            cache_path = self.cover_cache_dir / f"meta_{digest}.png"
         bmp.save(cache_path, format="PNG")
         send_oled_event("reload_cover", port=self.ipc_port)
         return cache_path.name
