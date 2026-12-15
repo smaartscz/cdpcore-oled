@@ -308,6 +308,9 @@ HTML_PAGE = r"""<!doctype html>
     <fieldset style="margin-block-end: 1.25rem;">
       <legend>Živý stav &amp; Rychlé akce</legend>
       <div class="field">
+        <img id="oled-preview" width="384" height="192" src="/api/preview.png" alt="Živý náhled OLED displeje" style="border: 2px solid var(--border); border-radius: 6px; background: #000; max-width: 100%; height: auto; image-rendering: pixelated; align-self: flex-start;">
+      </div>
+      <div class="field">
         <div id="live-status" class="hint">Načítám stav…</div>
         <div id="cache-status" class="hint">Cache obalů: —</div>
       </div>
@@ -632,6 +635,10 @@ HTML_PAGE = r"""<!doctype html>
     });
 
     setInterval(refreshStatus, 2000);
+    setInterval(() => {
+      const img = document.getElementById('oled-preview');
+      if (img) img.src = '/api/preview.png?t=' + Date.now();
+    }, 500);
 
     setInterval(async () => {
       try {
@@ -804,6 +811,7 @@ class WebConfigServer:
         get_status: Callable[[], dict[str, Any]] | None = None,
         on_clear_cache: Callable[[], int] | None = None,
         on_upload_cover: Callable[[bytes], str] | None = None,
+        get_preview_png: Callable[[], bytes] | None = None,
     ) -> None:
         self.port = port
         self.env_path = env_path
@@ -814,6 +822,7 @@ class WebConfigServer:
         self.get_status = get_status or (lambda: {})
         self.on_clear_cache = on_clear_cache or (lambda: 0)
         self.on_upload_cover = on_upload_cover
+        self.get_preview_png = get_preview_png
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -869,6 +878,19 @@ class WebConfigServer:
 
                 if self.path == "/api/status":
                     self._send_json(parent.get_status())
+                    return
+
+                if self.path.startswith("/api/preview.png"):
+                    if parent.get_preview_png is None:
+                        self._send_json({"error": "Preview unavailable"}, HTTPStatus.NOT_FOUND)
+                        return
+                    png = parent.get_preview_png()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
                     return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)

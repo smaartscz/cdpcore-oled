@@ -233,6 +233,7 @@ class TestIrControlAndWebUi(unittest.TestCase):
                 on_keymap_saved=lambda _km: None,
                 get_status=lambda: {"api_ok": True, "state": "playing", "cache_count": 2},
                 on_clear_cache=lambda: 2,
+                get_preview_png=lambda: b"\x89PNG\r\n\x1a\nTEST",
             )
             # Bind ephemeral port by passing port=0 directly to ThreadingHTTPServer
             srv.port = 18099
@@ -242,6 +243,10 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     st = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(st["state"], "playing")
                     self.assertEqual(st["cache_count"], 2)
+
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/preview.png?t=1", timeout=2) as resp:
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                    self.assertTrue(resp.read().startswith(b"\x89PNG"))
 
                 req = urllib.request.Request(
                     "http://127.0.0.1:18099/api/ir/keymap",
