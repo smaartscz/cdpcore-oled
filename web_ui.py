@@ -66,6 +66,23 @@ MANAGED_SERVICES = (
     "cdpcore-oled-web.service",
 )
 
+DEMO_SCREENS = (
+    ("pattern", "Testovací vzor (128×64)"),
+    ("playing", "Přehrávání"),
+    ("welcome", "Uvítací karta CD"),
+    ("paused", "Pauza"),
+    ("inserting", "Vkládání disku"),
+    ("loading", "Načítám CD"),
+    ("tray_open", "Otevřená mechanika"),
+    ("truly_empty", "Žádné CD"),
+    ("drive_disconnected", "Odpojená mechanika"),
+    ("non_audio", "Nepodporovaný disk"),
+    ("connecting", "Připojování k API"),
+    ("api_timeout", "Chyba spojení"),
+    ("error", "Chyba mechaniky"),
+    ("shutdown", "Vypínání (CRT animace)"),
+)
+
 IR_ACTIONS = (
     ("play_pause", "Play / Pause"),
     ("play", "Play"),
@@ -738,6 +755,22 @@ HTML_PAGE = r"""<!doctype html>
       <fieldset>
         <legend>Systémová diagnostika</legend>
         <div class="actions" style="justify-content: flex-end;">
+          <select id="display-test-screen" aria-label="Obrazovka pro test displeje" style="width: auto; max-width: 220px;">
+            <option value="pattern">Testovací vzor (128×64)</option>
+            <option value="playing">Přehrávání</option>
+            <option value="welcome">Uvítací karta CD</option>
+            <option value="paused">Pauza</option>
+            <option value="inserting">Vkládání disku</option>
+            <option value="loading">Načítám CD</option>
+            <option value="tray_open">Otevřená mechanika</option>
+            <option value="truly_empty">Žádné CD</option>
+            <option value="drive_disconnected">Odpojená mechanika</option>
+            <option value="non_audio">Nepodporovaný disk</option>
+            <option value="connecting">Připojování k API</option>
+            <option value="api_timeout">Chyba spojení</option>
+            <option value="error">Chyba mechaniky</option>
+            <option value="shutdown">Vypínání (CRT animace)</option>
+          </select>
           <button type="button" id="display-test-btn" class="secondary">Test displeje</button>
           <a href="/api/diagnostics/report" download="cdpcore-oled-diagnostics.txt"><button type="button" id="download-diag-btn" class="secondary">Stáhnout report</button></a>
           <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
@@ -1119,8 +1152,13 @@ HTML_PAGE = r"""<!doctype html>
     });
 
     document.getElementById('display-test-btn').addEventListener('click', async () => {
+      const screen = (document.getElementById('display-test-screen') || {}).value || 'pattern';
       try {
-        const res = await fetch('/api/display/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const res = await fetch('/api/display/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ screen }),
+        });
         const out = await res.json();
         if (!res.ok) throw new Error(out.error || 'Chyba testu displeje');
         showBanner(out.message);
@@ -1885,8 +1923,17 @@ class WebConfigServer:
                     return
 
                 if self.path == "/api/display/test":
-                    send_oled_event("display_test", port=parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091")))
-                    self._send_json({"ok": True, "message": "Test OLED displeje spuštěn (3 s)."})
+                    screen = str(data.get("screen") or "pattern").strip()
+                    valid_screens = {s[0] for s in DEMO_SCREENS}
+                    if screen not in valid_screens:
+                        self._send_json({"error": "Neplatná obrazovka testu."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    send_oled_event(
+                        "display_test",
+                        {"screen": screen, "duration": 4.0},
+                        port=parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091")),
+                    )
+                    self._send_json({"ok": True, "message": f"Test displeje spuštěn: {screen} (4 s)."})
                     return
 
                 if self.path == "/api/system/update":

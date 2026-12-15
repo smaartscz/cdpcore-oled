@@ -371,6 +371,12 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.render(time.monotonic(), "truly_empty")
             self.assertEqual(bus.i2c_rdwr.call_count, 1)
 
+            daemon.display_test_until = 0.0
+            daemon.demo_screen_until = time.monotonic() + 4.0
+            daemon.render(time.monotonic(), "playing")
+            daemon.render(time.monotonic(), "error")
+            self.assertGreaterEqual(bus.i2c_rdwr.call_count, 3)
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:
@@ -543,6 +549,16 @@ class TestIrControlAndWebUi(unittest.TestCase):
                 )
                 with urllib.request.urlopen(test_disp_req, timeout=2) as resp:
                     self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+                bad_disp_req = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/display/test",
+                    data=json.dumps({"screen": "invalid_screen"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx4:
+                    urllib.request.urlopen(bad_disp_req, timeout=2)
+                self.assertEqual(ctx4.exception.code, 400)
             finally:
                 srv.stop()
 
