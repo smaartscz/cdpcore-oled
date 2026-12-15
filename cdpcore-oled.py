@@ -585,6 +585,10 @@ class OledDaemon:
             1,
             min(255, int(os.environ.get("OLED_CONTRAST", str(DEFAULT_CONTRAST_NORMAL)))),
         )
+        self.playback_dim_sec = max(
+            0.0,
+            float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
+        )
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
@@ -625,6 +629,7 @@ class OledDaemon:
         self.last_idle_signature: tuple[Any, ...] | None = None
         self.is_dimmed = False
         self.is_asleep = False
+        self.manual_display_off = False
         self._current_contrast = float(self.contrast_normal)
         self._target_contrast = self.contrast_normal
         self._last_contrast_step = time.monotonic()
@@ -667,6 +672,9 @@ class OledDaemon:
             get_last_ir=self.ir_controller.get_last_event,
             on_config_saved=self.apply_runtime_config,
             on_keymap_saved=self.ir_controller.set_keymap,
+            get_status=self.get_web_status,
+            on_clear_cache=self.clear_all_cover_cache,
+            on_upload_cover=self.upload_custom_cover,
         )
         self.web_server.start()
 
@@ -677,6 +685,11 @@ class OledDaemon:
                 self.contrast_normal = max(1, min(255, int(cfg["OLED_CONTRAST"])))
                 if not self.is_dimmed and not self.is_asleep:
                     self._target_contrast = self.contrast_normal
+            except ValueError:
+                pass
+        if "OLED_PLAYBACK_DIM_SEC" in cfg:
+            try:
+                self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
             except ValueError:
                 pass
         if "DISCOGS_TOKEN" in cfg:
@@ -694,7 +707,14 @@ class OledDaemon:
         """Translate mapped IR remote action into CDPcore API request."""
         self.last_playback_activity = time.monotonic()
         if action == "power":
-            self.shutdown_requested = True
+            self.manual_display_off = not self.manual_display_off
+            if self.manual_display_off:
+                self._last_pages = [None] * 8
+                self.device.clear()
+                self.device.hide()
+                self.is_asleep = True
+            else:
+                self._wake_display()
             return
         if action in ("next", "prev"):
             now = time.monotonic()
@@ -730,6 +750,66 @@ class OledDaemon:
                 pass
 
         threading.Thread(target=post_worker, daemon=True).start()
+
+    def get_web_status(self) -> dict[str, Any]:
+        """Return live daemon & cover cache status for the WebGUI."""
+        cache_files = list(self.cover_cache_dir.glob("*.png")) if self.cover_cache_dir.is_dir() else []
+        cache_bytes = sum(p.stat().st_size for p in cache_files if p.is_file())
+        return {
+            "api_ok": self.api_ok,
+            "state": str(self.status_data.get("state") or "idle"),
+            "title": str(self.status_data.get("title") or self.status_data.get("track_title") or ""),
+            "artist": str(self.status_data.get("artist") or ""),
+            "album": str(self.status_data.get("album") or ""),
+            "disc_id": str(self.status_data.get("disc_id") or ""),
+            "volume": self.last_volume,
+            "muted": bool(self.last_muted),
+            "cache_count": len(cache_files),
+            "cache_bytes": cache_bytes,
+        }
+
+    def clear_all_cover_cache(self) -> int:
+        """Delete all cached cover PNGs from disk and clear memory cache."""
+        removed = 0
+        if self.cover_cache_dir.is_dir():
+            for path in self.cover_cache_dir.glob("*.png"):
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        self.clear_cover_cache()
+        return removed
+
+    def upload_custom_cover(self, raw_bytes: bytes) -> str:
+        """Convert uploaded image to 36x36 1-bit PNG and save for current disc."""
+        disc_id = str(self.status_data.get("disc_id") or "")
+        artist = str(self.status_data.get("artist") or self.status_data.get("album") or "")
+        album = str(self.status_data.get("album") or "")
+        total = self.status_data.get("tracks_total") or self.status_data.get("total_tracks") or 0
+        if not disc_id and not artist and not album:
+            raise RuntimeError("Momentálně není vložené žádné CD s metadaty.")
+
+        with Image.open(BytesIO(raw_bytes)) as img:
+            gray = ImageOps.fit(
+                img.convert("L"),
+                (COVER_IMG_SIZE, COVER_IMG_SIZE),
+                method=Image.Resampling.LANCZOS,
+            )
+            gray = ImageOps.autocontrast(gray, cutoff=2)
+            bmp = gray.convert("1", dither=Image.Dither.NONE)
+
+        self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = self._cover_cache_path(disc_id, artist, album, total)
+        bmp.save(cache_path, format="PNG")
+        self._prune_cover_cache()
+
+        key = (disc_id, artist, album, total)
+        with self.cover_lock:
+            self.cover_key = key
+            self.cover_bitmap = bmp
+            self.cover_fetching_key = None
+        return cache_path.name
 
     def _cover_cache_path(self, disc_id: str, artist: str, album: str, total: Any) -> Path:
         """Build safe cache file path keyed by disc_id (or artist/album hash)."""
@@ -916,7 +996,15 @@ class OledDaemon:
         self._target_contrast = self.contrast_normal
 
     def update_idle_management(self, now: float, mode: str) -> None:
-        """Handle smooth dim, playback night dim (15s), and sleep timeouts."""
+        """Handle manual standby, smooth dim, playback night dim, and sleep timeouts."""
+        if self.manual_display_off:
+            if not self.is_asleep:
+                self._last_pages = [None] * 8
+                self.device.clear()
+                self.device.hide()
+                self.is_asleep = True
+            return
+
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
                 self._wake_display()
@@ -924,8 +1012,13 @@ class OledDaemon:
             if track != self._last_playback_track:
                 self._last_playback_track = track
                 self.last_playback_activity = now
-            if mode == "playing" and now >= self.volume_overlay_until and now >= self.skip_anim_until:
-                if now - self.last_playback_activity >= PLAYBACK_DIM_TIMEOUT_SEC:
+            if (
+                self.playback_dim_sec > 0
+                and mode == "playing"
+                and now >= self.volume_overlay_until
+                and now >= self.skip_anim_until
+            ):
+                if now - self.last_playback_activity >= self.playback_dim_sec:
                     self._target_contrast = max(20, int(round(self.contrast_normal * 0.55)))
                     self.is_dimmed = True
                 else:

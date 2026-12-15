@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -26,6 +27,7 @@ ENV_KEYS = (
     "OLED_I2C_ADDRESS",
     "OLED_I2C_FAST_MODE",
     "OLED_CONTRAST",
+    "OLED_PLAYBACK_DIM_SEC",
     "OLED_WEB_PORT",
     "CDPCORE_API_URL",
     "CD_DEVICE",
@@ -47,7 +49,7 @@ IR_ACTIONS = (
     ("volume_up", "Hlasitost +"),
     ("volume_down", "Hlasitost −"),
     ("mute", "Ztlumit (Mute)"),
-    ("power", "Vypnout / Restart"),
+    ("power", "Standby displeje (Zap/Vyp)"),
 )
 
 HTML_PAGE = r"""<!doctype html>
@@ -303,6 +305,25 @@ HTML_PAGE = r"""<!doctype html>
 
     <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
 
+    <fieldset style="margin-block-end: 1.25rem;">
+      <legend>Živý stav &amp; Rychlé akce</legend>
+      <div class="field">
+        <div id="live-status" class="hint">Načítám stav…</div>
+        <div id="cache-status" class="hint">Cache obalů: —</div>
+      </div>
+      <div class="field">
+        <label for="cover-file">Vlastní obal pro aktuální CD (přepíše automatický)</label>
+        <div class="actions">
+          <input type="file" id="cover-file" accept="image/*" style="max-width: 320px;">
+          <button type="button" id="upload-cover-btn">Nahrát obal</button>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="button" id="clear-cache-btn">Vymazat cache obalů</button>
+        <button type="button" id="restart-svc-btn">Restartovat OLED službu</button>
+      </div>
+    </fieldset>
+
     <form id="config-form" aria-labelledby="config-heading">
       <h2 id="config-heading" hidden>Systémové nastavení</h2>
 
@@ -323,6 +344,11 @@ HTML_PAGE = r"""<!doctype html>
         <div class="field">
           <label for="OLED_CONTRAST">Jas displeje: <strong id="contrast-val">70</strong> / 255</label>
           <input type="range" id="OLED_CONTRAST" name="OLED_CONTRAST" min="1" max="255" value="70">
+        </div>
+        <div class="field">
+          <label for="OLED_PLAYBACK_DIM_SEC">Noční / provozní útlum při přehrávání (s)</label>
+          <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          <span class="hint">Po kolika sekundách přehrávání jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
         </div>
         <div class="field-inline">
           <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
@@ -494,6 +520,7 @@ HTML_PAGE = r"""<!doctype html>
           OLED_I2C_ADDRESS: document.getElementById('OLED_I2C_ADDRESS').value.trim(),
           OLED_I2C_FAST_MODE: document.getElementById('OLED_I2C_FAST_MODE').checked ? '1' : '0',
           OLED_CONTRAST: document.getElementById('OLED_CONTRAST').value,
+          OLED_PLAYBACK_DIM_SEC: document.getElementById('OLED_PLAYBACK_DIM_SEC').value.trim(),
           OLED_WEB_PORT: document.getElementById('OLED_WEB_PORT').value.trim(),
           CDPCORE_API_URL: document.getElementById('CDPCORE_API_URL').value.trim(),
           CD_DEVICE: document.getElementById('CD_DEVICE').value.trim(),
@@ -551,6 +578,61 @@ HTML_PAGE = r"""<!doctype html>
       }
     });
 
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const st = await res.json();
+        const stateText = st.api_ok ? st.state : 'offline (API nedostupné)';
+        const trackText = st.title ? `${st.artist ? st.artist + ' – ' : ''}${st.title}` : '—';
+        document.getElementById('live-status').textContent = `Stav: ${stateText} | Skladba: ${trackText}`;
+        const kb = ((st.cache_bytes || 0) / 1024).toFixed(1);
+        document.getElementById('cache-status').textContent = `Cache obalů: ${st.cache_count || 0} položek (${kb} KB)`;
+      } catch (_) {}
+    }
+
+    document.getElementById('clear-cache-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/cache/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba');
+        showBanner(out.message);
+        refreshStatus();
+      } catch (err) { showBanner(err.message, true); }
+    });
+
+    document.getElementById('upload-cover-btn').addEventListener('click', async () => {
+      const fileInput = document.getElementById('cover-file');
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) { showBanner('Nejprve vyber obrázek.', true); return; }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const res = await fetch('/api/cache/upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ image_base64: reader.result }),
+          });
+          const out = await res.json();
+          if (!res.ok) throw new Error(out.error || 'Chyba nahrávání');
+          showBanner(out.message);
+          fileInput.value = '';
+          refreshStatus();
+        } catch (err) { showBanner(err.message, true); }
+      };
+      reader.readAsDataURL(file);
+    });
+
+    document.getElementById('restart-svc-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/service/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba');
+        showBanner(out.message);
+      } catch (err) { showBanner(err.message, true); }
+    });
+
+    setInterval(refreshStatus, 2000);
+
     setInterval(async () => {
       try {
         const res = await fetch('/api/ir/last');
@@ -568,6 +650,7 @@ HTML_PAGE = r"""<!doctype html>
     }, 600);
 
     loadInitial();
+    refreshStatus();
   </script>
 </body>
 </html>
@@ -581,6 +664,7 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
         "OLED_I2C_ADDRESS": os.environ.get("OLED_I2C_ADDRESS", "0x3C"),
         "OLED_I2C_FAST_MODE": os.environ.get("OLED_I2C_FAST_MODE", "0"),
         "OLED_CONTRAST": os.environ.get("OLED_CONTRAST", "70"),
+        "OLED_PLAYBACK_DIM_SEC": os.environ.get("OLED_PLAYBACK_DIM_SEC", "15"),
         "OLED_WEB_PORT": os.environ.get("OLED_WEB_PORT", "8090"),
         "CDPCORE_API_URL": os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status"),
         "CD_DEVICE": os.environ.get("CD_DEVICE", "/dev/sr0"),
@@ -717,6 +801,9 @@ class WebConfigServer:
         get_last_ir: Callable[[], dict[str, Any]],
         on_config_saved: Callable[[dict[str, str]], None],
         on_keymap_saved: Callable[[dict[str, str]], None],
+        get_status: Callable[[], dict[str, Any]] | None = None,
+        on_clear_cache: Callable[[], int] | None = None,
+        on_upload_cover: Callable[[bytes], str] | None = None,
     ) -> None:
         self.port = port
         self.env_path = env_path
@@ -724,6 +811,9 @@ class WebConfigServer:
         self.get_last_ir = get_last_ir
         self.on_config_saved = on_config_saved
         self.on_keymap_saved = on_keymap_saved
+        self.get_status = get_status or (lambda: {})
+        self.on_clear_cache = on_clear_cache or (lambda: 0)
+        self.on_upload_cover = on_upload_cover
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -777,6 +867,10 @@ class WebConfigServer:
                     self._send_json(parent.get_last_ir())
                     return
 
+                if self.path == "/api/status":
+                    self._send_json(parent.get_status())
+                    return
+
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
             def do_POST(self) -> None:  # noqa: N802
@@ -822,6 +916,45 @@ class WebConfigServer:
                     self._send_json({
                         "ok": True,
                         "message": f"IR mapování uloženo ({len(clean)} tlačítek).",
+                    })
+                    return
+
+                if self.path == "/api/cache/clear":
+                    removed = parent.on_clear_cache()
+                    self._send_json({
+                        "ok": True,
+                        "message": f"Cache obalů vymazána ({removed} souborů).",
+                    })
+                    return
+
+                if self.path == "/api/cache/upload":
+                    if parent.on_upload_cover is None:
+                        self._send_json({"error": "Upload není podporován."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    b64 = str(data.get("image_base64") or "")
+                    if "," in b64:
+                        b64 = b64.split(",", 1)[1]
+                    try:
+                        raw_bytes = base64.b64decode(b64, validate=True)
+                        filename = parent.on_upload_cover(raw_bytes)
+                    except Exception as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json({
+                        "ok": True,
+                        "message": f"Vlastní obal uložen ({filename}).",
+                    })
+                    return
+
+                if self.path == "/api/service/restart":
+                    def _restart() -> None:
+                        threading.Event().wait(0.3)
+                        subprocess.Popen(["systemctl", "restart", "cdpcore-oled.service"])
+
+                    threading.Thread(target=_restart, daemon=True).start()
+                    self._send_json({
+                        "ok": True,
+                        "message": "Služba cdpcore-oled.service se restartuje…",
                     })
                     return
 
