@@ -673,12 +673,13 @@ class OledDaemon:
                 )
                 draw.bitmap((ox + 1, cover_y + 1), cover_bmp, fill="white")
             else:
+                cd_angle = (now * 3.5) % (2.0 * math.pi) if mode == "playing" else 0.4
                 draw_spinning_cd(
                     draw,
                     ox + COVER_BOX_SIZE // 2,
                     cover_y + COVER_BOX_SIZE // 2,
                     16,
-                    0.4,
+                    cd_angle,
                 )
 
             # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or PŘIPR.)
