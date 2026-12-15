@@ -7,13 +7,15 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import requests
-from PIL import ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from luma.core.interface.serial import i2c
 from luma.core.render import canvas
 from luma.oled.device import sh1106
@@ -33,7 +35,7 @@ API_TIMEOUT_SEC = 1.2
 DISC_POLL_INTERVAL_SEC = 1.5
 
 # Contrast & burn-in protection
-CONTRAST_NORMAL = 110
+DEFAULT_CONTRAST_NORMAL = 70
 CONTRAST_DIM = 15
 DIM_TIMEOUT_SEC = 30.0
 SLEEP_TIMEOUT_SEC = 300.0
@@ -49,6 +51,11 @@ CDS_TRAY_OPEN = 2
 CDS_DRIVE_NOT_READY = 3
 CDS_DISC_OK = 4
 CDS_AUDIO = 100
+
+# Album cover art settings
+COVER_BOX_SIZE = 38
+COVER_IMG_SIZE = 36
+COVER_TIMEOUT_SEC = 4.0
 
 # Scrolling text constants
 SCROLL_PAUSE_SEC = 1.5
@@ -220,9 +227,10 @@ def draw_scrolling_text(
     speed_px_s: float,
 ) -> None:
     """Draw text clipped to max_width, scrolling smoothly if it overflows."""
-    if not text:
+    if not text or max_width <= 0:
         return
-    tw, _ = text_size(draw, text, font)
+    tw, th = text_size(draw, text, font)
+    line_h = max(14, th + 4)
     if tw <= max_width:
         draw.text((x, y), text, font=font, fill="white")
         return
@@ -235,8 +243,29 @@ def draw_scrolling_text(
         scroll_time = elapsed_in_text - SCROLL_PAUSE_SEC
         offset = int(scroll_time * speed_px_s) % max(1, loop_w)
 
-    draw.text((x - offset, y), full_loop_text, font=font, fill="white")
-    draw.text((x - offset + loop_w, y), text, font=font, fill="white")
+    # Render onto an offscreen 1-bit mask so text never bleeds outside max_width
+    mask = Image.new("1", (max_width, line_h), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    mask_draw.text((-offset, 0), full_loop_text, font=font, fill=1)
+    mask_draw.text((-offset + loop_w, 0), text, font=font, fill=1)
+    draw.bitmap((x, y), mask, fill="white")
+
+
+def fetch_dithered_cover(cover_url: str) -> Image.Image | None:
+    """Fetch cover image (following redirects) and convert to 1-bit Floyd-Steinberg."""
+    try:
+        resp = requests.get(cover_url, allow_redirects=True, timeout=COVER_TIMEOUT_SEC)
+        resp.raise_for_status()
+        with Image.open(BytesIO(resp.content)) as img:
+            gray = img.convert("L")
+            gray = ImageOps.autocontrast(gray, cutoff=2)
+            resized = gray.resize(
+                (COVER_IMG_SIZE, COVER_IMG_SIZE),
+                Image.Resampling.LANCZOS,
+            )
+            return resized.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+    except Exception:
+        return None
 
 
 def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> None:
@@ -332,13 +361,20 @@ class OledDaemon:
         i2c_addr = parse_i2c_address(os.environ.get("OLED_I2C_ADDRESS", "0x3C"))
         self.api_url = os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status")
         self.cd_device = os.environ.get("CD_DEVICE", "/dev/sr0")
+        self.contrast_normal = max(
+            1,
+            min(255, int(os.environ.get("OLED_CONTRAST", str(DEFAULT_CONTRAST_NORMAL)))),
+        )
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
+        self.cover_url = os.environ.get("CDPCORE_COVER_URL") or urlunparse(
+            parsed._replace(path="/cover", query="", fragment="")
+        )
 
         serial = i2c(port=i2c_port, address=i2c_addr)
         self.device = sh1106(serial, width=WIDTH, height=HEIGHT)
-        self.device.contrast(CONTRAST_NORMAL)
+        self.device.contrast(self.contrast_normal)
         self.device.show()
 
         self.font_10 = load_font("DejaVuSans.ttf", 10)
@@ -368,6 +404,37 @@ class OledDaemon:
 
         self.empty_saver_pos = (24, 24)
         self.last_empty_move = 0.0
+
+        self.cover_lock = threading.Lock()
+        self.cover_key: tuple[Any, ...] | None = None
+        self.cover_bitmap: Image.Image | None = None
+        self.cover_fetching_key: tuple[Any, ...] | None = None
+
+    def ensure_cover_for_album(self, key: tuple[Any, ...]) -> Image.Image | None:
+        """Return cached 1-bit cover art or trigger background fetch for new disc/album."""
+        with self.cover_lock:
+            if self.cover_key == key:
+                return self.cover_bitmap
+            if self.cover_fetching_key == key:
+                return None
+            self.cover_fetching_key = key
+
+        def worker() -> None:
+            bmp = fetch_dithered_cover(self.cover_url)
+            with self.cover_lock:
+                if self.cover_fetching_key == key:
+                    self.cover_key = key
+                    self.cover_bitmap = bmp
+                    self.cover_fetching_key = None
+
+        threading.Thread(target=worker, daemon=True).start()
+        return None
+
+    def clear_cover_cache(self) -> None:
+        with self.cover_lock:
+            self.cover_key = None
+            self.cover_bitmap = None
+            self.cover_fetching_key = None
 
     def request_shutdown(self, _signum: int, _frame: Any) -> None:
         self.shutdown_requested = True
@@ -434,7 +501,7 @@ class OledDaemon:
                 self.device.show()
                 self.is_asleep = False
             if self.is_dimmed:
-                self.device.contrast(CONTRAST_NORMAL)
+                self.device.contrast(self.contrast_normal)
                 self.is_dimmed = False
             self.idle_since = None
             self.last_idle_signature = None
@@ -457,7 +524,7 @@ class OledDaemon:
                 self.device.show()
                 self.is_asleep = False
             if self.is_dimmed:
-                self.device.contrast(CONTRAST_NORMAL)
+                self.device.contrast(self.contrast_normal)
                 self.is_dimmed = False
             return
 
@@ -488,6 +555,9 @@ class OledDaemon:
         """Render the current screen to the OLED."""
         if self.is_asleep:
             return
+
+        if mode in ("truly_empty", "tray_open", "non_audio"):
+            self.clear_cover_cache()
 
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
@@ -549,9 +619,13 @@ class OledDaemon:
         total = self.status_data.get("tracks_total") or self.status_data.get("total_tracks") or 0
         title = str(self.status_data.get("title") or self.status_data.get("track_title") or "")
         artist = str(self.status_data.get("artist") or self.status_data.get("album") or "")
+        album = str(self.status_data.get("album") or "")
         position = float(self.status_data.get("position") or self.status_data.get("elapsed") or 0)
         duration = float(self.status_data.get("duration") or 0)
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
+
+        cover_key = (artist, album, total)
+        cover_bmp = self.ensure_cover_for_album(cover_key)
 
         scroll_key = (title, artist)
         if scroll_key != self.last_scroll_key:
@@ -560,49 +634,72 @@ class OledDaemon:
         scroll_elapsed = now - self.scroll_start
 
         track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
-        if mode in ("stopped", "loaded"):
-            right_label = "PŘIPRAVENO"
-        else:
-            right_label = f"{format_mmss(position)}/{format_mmss(duration)}"
+        rx = ox + COVER_BOX_SIZE + 4
+        max_w = max(16, WIDTH - rx - 1)
 
         with canvas(self.device) as draw:
-            # Top row (y0)
-            icon_w = draw_state_icon(draw, mode, ox, y0 + 1)
-            draw.text((ox + icon_w + 3, y0), track_label, font=self.font_11_bold, fill="white")
-            rw, _ = text_size(draw, right_label, self.font_10)
-            draw.text((WIDTH - rw - 1 + ox, y0 + 1), right_label, font=self.font_10, fill="white")
+            # Left: 38x38 album cover frame (or fallback CD icon)
+            draw.rectangle(
+                (ox, y0, ox + COVER_BOX_SIZE - 1, y0 + COVER_BOX_SIZE - 1),
+                outline="white",
+                fill="black",
+            )
+            if cover_bmp is not None:
+                draw.bitmap((ox + 1, y0 + 1), cover_bmp, fill="white")
+            else:
+                draw_spinning_cd(draw, ox + COVER_BOX_SIZE // 2, y0 + COVER_BOX_SIZE // 2, 13, 0.4)
 
-            # Second row (y0 + 16): Track title
+            # Right Row 1 (y0): state icon + track/total + elapsed (or PŘIPRAVENO)
+            icon_w = draw_state_icon(draw, mode, rx, y0 + 1)
+            draw.text((rx + icon_w + 3, y0), track_label, font=self.font_11_bold, fill="white")
+            if mode in ("stopped", "loaded"):
+                top_right = "PŘIPRAVENO"
+            else:
+                top_right = format_mmss(position)
+            rw, _ = text_size(draw, top_right, self.font_10)
+            draw.text((WIDTH - rw - 1, y0 + 1), top_right, font=self.font_10, fill="white")
+
+            # Right Row 2 (y0 + 13): Track title
             draw_scrolling_text(
                 draw,
                 title,
-                ox,
-                y0 + 16,
-                WIDTH - 2,
+                rx,
+                y0 + 13,
+                max_w,
                 self.font_11_bold,
                 scroll_elapsed,
                 TITLE_SCROLL_SPEED,
             )
 
-            # Third row (y0 + 31): C2 warning or artist/album
+            # Right Row 3 (y0 + 27): C2 warning or artist/album
             if c2_errors > 0:
-                draw.text(
-                    (ox, y0 + 31),
-                    f"! Chyby C2: {c2_errors}",
-                    font=self.font_10,
-                    fill="white",
+                draw_scrolling_text(
+                    draw,
+                    f"! C2: {c2_errors}",
+                    rx,
+                    y0 + 27,
+                    max_w,
+                    self.font_10,
+                    scroll_elapsed,
+                    ARTIST_SCROLL_SPEED,
                 )
             else:
                 draw_scrolling_text(
                     draw,
                     artist,
-                    ox,
-                    y0 + 31,
-                    WIDTH - 2,
+                    rx,
+                    y0 + 27,
+                    max_w,
                     self.font_10,
                     scroll_elapsed,
                     ARTIST_SCROLL_SPEED,
                 )
+
+            # Right Row 4 (y0 + 38): Total duration
+            if mode not in ("stopped", "loaded") and duration > 0:
+                dur_label = format_mmss(duration)
+                dw, _ = text_size(draw, dur_label, self.font_10)
+                draw.text((WIDTH - dw - 1, y0 + 38), dur_label, font=self.font_10, fill="white")
 
             # Bottom progress bar (y0 + 50)
             bar_x0 = ox + 1
