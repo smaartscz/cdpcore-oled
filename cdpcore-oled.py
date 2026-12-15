@@ -49,7 +49,7 @@ CONTRAST_DIM = 15
 DIM_TIMEOUT_SEC = 30.0
 PLAYBACK_DIM_TIMEOUT_SEC = 15.0
 SLEEP_TIMEOUT_SEC = 300.0
-CONNECT_SLEEP_TIMEOUT_SEC = 120.0
+CONNECT_ERROR_TIMEOUT_SEC = 20.0
 ORBIT_INTERVAL_SEC = 45.0
 ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
@@ -80,6 +80,7 @@ FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 
 INACTIVE_STATES = frozenset({
     "connecting",
+    "api_timeout",
     "error",
     "truly_empty",
     "non_audio",
@@ -613,6 +614,7 @@ class OledDaemon:
 
         self.last_api_poll = 0.0
         self.api_ok = False
+        self.connecting_since: float | None = None
         self.status_data: dict[str, Any] = {}
         self._api_polling = False
 
@@ -853,7 +855,13 @@ class OledDaemon:
     def resolve_screen_mode(self) -> str:
         """Determine active screen mode according to priority rules."""
         if not self.api_ok:
+            now = time.monotonic()
+            if self.connecting_since is None:
+                self.connecting_since = now
+            if now - self.connecting_since >= CONNECT_ERROR_TIMEOUT_SEC:
+                return "api_timeout"
             return "connecting"
+        self.connecting_since = None
 
         error = self.status_data.get("error")
         error_msg = self.status_data.get("error_message")
@@ -957,8 +965,7 @@ class OledDaemon:
             return
 
         idle_elapsed = now - self.idle_since
-        sleep_timeout = CONNECT_SLEEP_TIMEOUT_SEC if mode == "connecting" else SLEEP_TIMEOUT_SEC
-        if idle_elapsed >= sleep_timeout:
+        if idle_elapsed >= SLEEP_TIMEOUT_SEC:
             if not self.is_asleep:
                 self._last_pages = [None] * 8
                 self.device.clear()
@@ -1088,6 +1095,21 @@ class OledDaemon:
             )
             draw_connecting_icon(draw, cx, y0 + 13, phase)
             draw_centered_text(draw, "Připojování...", y0 + 25, self.font_11_bold, cx)
+            draw_centered_text(draw, self.api_host_port, y0 + 39, self.font_10, cx)
+            return
+
+        if mode == "api_timeout":
+            cx = WIDTH // 2 + ox
+            draw.rounded_rectangle(
+                (2 + ox, y0 + 2, WIDTH - 3, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_warning_icon(draw, 16 + ox, y0 + 11)
+            draw.text((28 + ox, y0 + 6), "CHYBA SPOJENÍ", font=self.font_10, fill="white")
+            draw.line((6 + ox, y0 + 21, WIDTH - 7, y0 + 21), fill="white")
+            draw_centered_text(draw, "Backend nedostupný", y0 + 26, self.font_10, cx)
             draw_centered_text(draw, self.api_host_port, y0 + 39, self.font_10, cx)
             return
 
