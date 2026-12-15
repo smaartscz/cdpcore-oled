@@ -37,6 +37,7 @@ CONTRAST_NORMAL = 110
 CONTRAST_DIM = 15
 DIM_TIMEOUT_SEC = 30.0
 SLEEP_TIMEOUT_SEC = 300.0
+CONNECT_SLEEP_TIMEOUT_SEC = 120.0
 ORBIT_INTERVAL_SEC = 45.0
 ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
@@ -58,6 +59,8 @@ ARTIST_SCROLL_SPEED = 18.0  # px/s
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 
 INACTIVE_STATES = frozenset({
+    "connecting",
+    "error",
     "truly_empty",
     "non_audio",
     "tray_open",
@@ -439,7 +442,13 @@ class OledDaemon:
 
         track = self.status_data.get("track") or self.status_data.get("track_number")
         pos = self.status_data.get("position") or self.status_data.get("elapsed")
-        sig = (mode, track, pos if mode in ("paused", "stopped", "loaded") else None)
+        err = self.status_data.get("error_message") or self.status_data.get("error")
+        sig = (
+            mode,
+            track,
+            pos if mode in ("paused", "stopped", "loaded") else None,
+            err if mode == "error" else None,
+        )
 
         if sig != self.last_idle_signature:
             self.last_idle_signature = sig
@@ -457,7 +466,8 @@ class OledDaemon:
             return
 
         idle_elapsed = now - self.idle_since
-        if idle_elapsed >= SLEEP_TIMEOUT_SEC:
+        sleep_timeout = CONNECT_SLEEP_TIMEOUT_SEC if mode == "connecting" else SLEEP_TIMEOUT_SEC
+        if idle_elapsed >= sleep_timeout:
             if not self.is_asleep:
                 self.device.clear()
                 self.device.hide()
@@ -468,8 +478,8 @@ class OledDaemon:
                 self.is_dimmed = True
 
     def current_orbit(self, now: float, mode: str) -> tuple[int, int]:
-        """Return (ox, oy) pixel orbit offset for active mode."""
-        if mode not in ACTIVE_PLAYER_STATES and mode != "loading":
+        """Return (ox, oy) pixel orbit offset for burn-in protection."""
+        if mode == "truly_empty":
             return 0, 0
         idx = int((now - self.orbit_start) // ORBIT_INTERVAL_SEC) % len(ORBIT_STEPS)
         return ORBIT_STEPS[idx]
@@ -484,8 +494,8 @@ class OledDaemon:
 
         if mode == "connecting":
             with canvas(self.device) as draw:
-                draw_centered_text(draw, "Připojování...", Y_OFF + 16, self.font_15)
-                draw_centered_text(draw, self.api_host_port, Y_OFF + 38, self.font_11)
+                draw_centered_text(draw, "Připojování...", y0 + 16, self.font_15, WIDTH // 2 + ox)
+                draw_centered_text(draw, self.api_host_port, y0 + 38, self.font_11, WIDTH // 2 + ox)
             return
 
         if mode == "error":
@@ -493,34 +503,34 @@ class OledDaemon:
             line1 = msg[:21].strip()
             line2 = msg[21:42].strip()
             with canvas(self.device) as draw:
-                draw.rectangle((0, Y_OFF, WIDTH - 1, Y_OFF + 15), fill="white")
-                draw_centered_text(draw, "! CHYBA MECHANIKY !", Y_OFF + 2, self.font_10, fill="black")
+                draw.rectangle((ox, y0, WIDTH - 1, y0 + 15), fill="white")
+                draw_centered_text(draw, "! CHYBA MECHANIKY !", y0 + 2, self.font_10, WIDTH // 2 + ox, fill="black")
                 if line1:
-                    draw_centered_text(draw, line1, Y_OFF + 22, self.font_10)
+                    draw_centered_text(draw, line1, y0 + 22, self.font_10, WIDTH // 2 + ox)
                 if line2:
-                    draw_centered_text(draw, line2, Y_OFF + 36, self.font_10)
+                    draw_centered_text(draw, line2, y0 + 36, self.font_10, WIDTH // 2 + ox)
             return
 
         if mode == "non_audio":
             with canvas(self.device) as draw:
-                draw.rounded_rectangle((6, Y_OFF + 8, WIDTH - 7, Y_OFF + 28), radius=3, outline="white")
-                draw_centered_text(draw, "NEPODPOROVÁNO", Y_OFF + 12, self.font_11_bold)
-                draw_centered_text(draw, "DVD / Datový disk", Y_OFF + 36, self.font_11)
+                draw.rounded_rectangle((6 + ox, y0 + 8, WIDTH - 7 + ox, y0 + 28), radius=3, outline="white")
+                draw_centered_text(draw, "NEPODPOROVÁNO", y0 + 12, self.font_11_bold, WIDTH // 2 + ox)
+                draw_centered_text(draw, "DVD / Datový disk", y0 + 36, self.font_11, WIDTH // 2 + ox)
             return
 
         if mode == "loading":
             angle = (now * 9.0) % (2.0 * math.pi)
             dots = "." * (int(now * 2) % 4)
             with canvas(self.device) as draw:
-                draw_spinning_cd(draw, 22 + ox, Y_OFF + 28 + oy, 14, angle)
-                draw.text((46 + ox, Y_OFF + 14 + oy), f"Načítám{dots}", font=self.font_11_bold, fill="white")
-                draw.text((46 + ox, Y_OFF + 32 + oy), "Čtení TOC", font=self.font_10, fill="white")
+                draw_spinning_cd(draw, 22 + ox, y0 + 28, 14, angle)
+                draw.text((46 + ox, y0 + 14), f"Načítám{dots}", font=self.font_11_bold, fill="white")
+                draw.text((46 + ox, y0 + 32), "Čtení TOC", font=self.font_10, fill="white")
             return
 
         if mode == "tray_open":
             with canvas(self.device) as draw:
-                draw_centered_text(draw, "OTEVŘENÁ", Y_OFF + 12, self.font_15)
-                draw_centered_text(draw, "MECHANIKA", Y_OFF + 32, self.font_15)
+                draw_centered_text(draw, "OTEVŘENÁ", y0 + 12, self.font_15, WIDTH // 2 + ox)
+                draw_centered_text(draw, "MECHANIKA", y0 + 32, self.font_15, WIDTH // 2 + ox)
             return
 
         if mode == "truly_empty":
