@@ -169,9 +169,11 @@ def draw_cached_text(
     key = (text, id(font))
     cached = _TEXT_BMP_CACHE.get(key)
     if cached is None:
-        tw, th = text_size(draw, text, font)
-        bw = max(1, tw + 1)
-        bh = max(1, th + 2)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        bw = max(1, bbox[2] + 2)
+        bh = max(1, bbox[3] + 2)
         bmp = Image.new("1", (bw, bh), 0)
         ImageDraw.Draw(bmp).text((0, 0), text, font=font, fill=1)
         if len(_TEXT_BMP_CACHE) >= _TEXT_BMP_CACHE_MAX:
@@ -1781,16 +1783,16 @@ class OledDaemon:
             now < self.skip_anim_until
             or now < self.volume_overlay_until
             or mode == "inserting"
+            or self._has_active_scroll
             or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
         ):
             return LOOP_SLEEP_SEC
         if (
             mode in ("loading", "paused", "connecting")
             or now < self.disc_welcome_until
-            or self._has_active_scroll
             or bool(self.status_data.get("buffering", False))
         ):
-            return 0.100
+            return 0.066
         return 0.200
 
     def run(self) -> int:

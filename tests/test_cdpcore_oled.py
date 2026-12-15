@@ -357,7 +357,7 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.disc_welcome_until = 0.0
             self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.200)
             daemon._has_active_scroll = True
-            self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.100)
+            self.assertEqual(daemon._target_frame_interval(now, "playing"), cdp.LOOP_SLEEP_SEC)
             daemon.skip_anim_until = now + 0.5
             self.assertEqual(daemon._target_frame_interval(now, "playing"), cdp.LOOP_SLEEP_SEC)
 
