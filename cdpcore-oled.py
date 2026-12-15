@@ -370,16 +370,16 @@ def resolve_cover_art(cover_url: str, artist: str, album: str) -> Image.Image | 
 
 
 def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> None:
-    """Play 4-phase CRT TV power-off animation at 25 FPS, then turn display off."""
+    """Play CRT TV power-off animation starting from fullscreen 'Vypínám...'."""
     fps = 25
     frame_dt = 1.0 / fps
     device.show()
     device.contrast(140)
 
-    cy = HEIGHT // 2 + Y_OFF // 2
     cx = WIDTH // 2
+    cy = HEIGHT // 2 + Y_OFF // 2
     full_left, full_top, full_right, full_bottom = 8, 9, 120, 55
-    label = "Vypínání"
+    label = "Vypínám..."
 
     def run_phase(duration: float, render_fn: Any) -> None:
         steps = max(1, int(round(duration * fps)))
@@ -391,26 +391,8 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
             if frame_dt - dt > 0:
                 time.sleep(frame_dt - dt)
 
-    # Phase 1 (0.45 s): Opening frame + progressive typing
-    def phase1(p: float) -> None:
-        half_w = max(2, int(round((full_right - full_left) / 2 * p)))
-        half_h = max(2, int(round((full_bottom - full_top) / 2 * p)))
-        chars = max(0, int(round(len(label) * p)))
-        with canvas(device) as draw:
-            draw.rounded_rectangle(
-                (cx - half_w, cy - half_h, cx + half_w, cy + half_h),
-                radius=4,
-                outline="white",
-                fill="black",
-            )
-            if chars > 0 and half_h >= 10:
-                partial = label[:chars]
-                _, th = text_size(draw, label, font_15)
-                draw_centered_text(draw, partial, cy - th // 2 - 2, font_15, cx)
-
-    # Phase 2 (0.75 s): Hold & fade contrast 140 -> 20
-    def phase2(p: float) -> None:
-        device.contrast(int(round(140 - (140 - 20) * p)))
+    # Phase 1 (0.85 s): Fullscreen 'Vypínám...' in rounded frame
+    def phase1(_p: float) -> None:
         with canvas(device) as draw:
             draw.rounded_rectangle(
                 (full_left, full_top, full_right, full_bottom),
@@ -421,21 +403,26 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
             _, th = text_size(draw, label, font_15)
             draw_centered_text(draw, label, cy - th // 2 - 2, font_15, cx)
 
-    # Phase 3 (0.35 s): Vertical collapse to thin horizontal line
-    def phase3(p: float) -> None:
+    # Phase 2 (0.35 s): Vertical CRT collapse to full-width horizontal line
+    def phase2(p: float) -> None:
         half_h = max(0, int(round((full_bottom - full_top) / 2 * (1.0 - p))))
         with canvas(device) as draw:
             if half_h <= 1:
                 draw.line((full_left, cy, full_right, cy), fill="white", width=1)
             else:
-                draw.rectangle(
+                draw.rounded_rectangle(
                     (full_left, cy - half_h, full_right, cy + half_h),
+                    radius=min(4, half_h),
                     outline="white",
                     fill="black",
                 )
+                if half_h >= 12:
+                    _, th = text_size(draw, label, font_15)
+                    draw_centered_text(draw, label, cy - th // 2 - 2, font_15, cx)
 
-    # Phase 4 (0.35 s): Horizontal shrink to center dot (64, cy)
-    def phase4(p: float) -> None:
+    # Phase 3 (0.35 s): Horizontal CRT shrink to center dot (64, cy) and fade out
+    def phase3(p: float) -> None:
+        device.contrast(int(round(140 - (140 - 30) * p)))
         half_w = max(0, int(round((full_right - full_left) / 2 * (1.0 - p))))
         with canvas(device) as draw:
             if half_w <= 1:
@@ -443,10 +430,9 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
             else:
                 draw.line((cx - half_w, cy, cx + half_w, cy), fill="white", width=1)
 
-    run_phase(0.45, phase1)
-    run_phase(0.75, phase2)
+    run_phase(0.85, phase1)
+    run_phase(0.35, phase2)
     run_phase(0.35, phase3)
-    run_phase(0.35, phase4)
 
     device.clear()
     device.hide()
