@@ -267,6 +267,33 @@ def draw_skip_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, direction: int) 
         draw.polygon([(cx + 3, cy), (cx + 13, cy - 7), (cx + 13, cy + 7)], fill="white")
 
 
+def draw_connecting_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, phase: int) -> None:
+    """Draw an animated 3-arc connection/signal icon."""
+    draw.ellipse((cx - 2, cy + 4, cx + 2, cy + 8), fill="white")
+    for idx, r in enumerate((6, 10, 14), start=1):
+        if phase >= idx:
+            draw.arc((cx - r, cy + 6 - r, cx + r, cy + 6 + r), start=225, end=315, fill="white", width=1)
+
+
+def draw_eject_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a crisp 20x14 eject / open-tray icon."""
+    draw.polygon([(cx, cy - 7), (cx - 9, cy + 2), (cx + 9, cy + 2)], fill="white")
+    draw.rectangle((cx - 9, cy + 5, cx + 9, cy + 8), fill="white")
+
+
+def draw_empty_cd_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a minimal 16x16 empty CD outline icon."""
+    draw.ellipse((cx - 8, cy - 8, cx + 8, cy + 8), outline="white", fill="black")
+    draw.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), outline="white", fill="black")
+
+
+def draw_warning_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw an 18x15 warning triangle with exclamation mark."""
+    draw.polygon([(cx, cy - 7), (cx - 9, cy + 7), (cx + 9, cy + 7)], outline="white", fill="black")
+    draw.line((cx, cy - 3, cx, cy + 2), fill="white", width=1)
+    draw.point((cx, cy + 4), fill="white")
+
+
 def draw_scrolling_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -331,7 +358,8 @@ def process_cover_bytes(content: bytes) -> Image.Image | None:
             gray = ImageOps.autocontrast(gray, cutoff=2)
             # Clean binary threshold (no Floyd-Steinberg salt-and-pepper dot noise)
             mono = gray.convert("1", dither=Image.Dither.NONE)
-            pixels = list(mono.getdata())
+            get_pixels = getattr(mono, "get_flattened_data", mono.getdata)
+            pixels = list(get_pixels())
             if not pixels:
                 return None
             lit_ratio = sum(1 for p in pixels if p > 0) / len(pixels)
@@ -600,7 +628,6 @@ class OledDaemon:
         self._last_contrast_step = time.monotonic()
         self.last_playback_activity = time.monotonic()
         self._last_playback_track: Any = None
-        self._last_frame_bytes: bytes | None = None
         self._last_pages: list[bytes | None] = [None] * 8
 
         self.orbit_start = time.monotonic()
@@ -873,7 +900,6 @@ class OledDaemon:
             self.device.contrast(new_int)
 
     def _wake_display(self) -> None:
-        self._last_frame_bytes = None
         self._last_pages = [None] * 8
         self._current_contrast = 0.0
         self.device.contrast(0)
@@ -934,7 +960,6 @@ class OledDaemon:
         sleep_timeout = CONNECT_SLEEP_TIMEOUT_SEC if mode == "connecting" else SLEEP_TIMEOUT_SEC
         if idle_elapsed >= sleep_timeout:
             if not self.is_asleep:
-                self._last_frame_bytes = None
                 self._last_pages = [None] * 8
                 self.device.clear()
                 self.device.hide()
@@ -962,11 +987,7 @@ class OledDaemon:
         frame = Image.new("1", (WIDTH, HEIGHT), 0)
         draw = ImageDraw.Draw(frame)
         self._draw_frame(draw, now, mode)
-
-        raw = frame.tobytes()
-        if raw != self._last_frame_bytes:
-            self._last_frame_bytes = raw
-            self._flush_dirty_pages(raw)
+        self._flush_dirty_pages(frame.tobytes())
 
     def _flush_dirty_pages(self, raw: bytes) -> None:
         """Send only changed 8-px pages (128 B each) batched in one I2C ioctl."""
@@ -1057,26 +1078,50 @@ class OledDaemon:
             return
 
         if mode == "connecting":
-            draw_centered_text(draw, "Připojování...", y0 + 16, self.font_15, WIDTH // 2 + ox)
-            draw_centered_text(draw, self.api_host_port, y0 + 38, self.font_11, WIDTH // 2 + ox)
+            cx = WIDTH // 2 + ox
+            phase = int(now * 3) % 4
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_connecting_icon(draw, cx, y0 + 13, phase)
+            draw_centered_text(draw, "Připojování...", y0 + 25, self.font_11_bold, cx)
+            draw_centered_text(draw, self.api_host_port, y0 + 39, self.font_10, cx)
             return
 
         if mode == "error":
+            cx = WIDTH // 2 + ox
             msg = str(self.status_data.get("error_message") or self.status_data.get("error") or "")[:42]
             line1 = msg[:21].strip()
             line2 = msg[21:42].strip()
-            draw.rectangle((ox, y0, WIDTH - 1, y0 + 15), fill="white")
-            draw_centered_text(draw, "! CHYBA MECHANIKY !", y0 + 2, self.font_10, WIDTH // 2 + ox, fill="black")
+            draw.rounded_rectangle(
+                (2 + ox, y0 + 2, WIDTH - 3, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_warning_icon(draw, 16 + ox, y0 + 11)
+            draw.text((28 + ox, y0 + 6), "CHYBA MECHANIKY", font=self.font_10, fill="white")
+            draw.line((6 + ox, y0 + 21, WIDTH - 7, y0 + 21), fill="white")
             if line1:
-                draw_centered_text(draw, line1, y0 + 22, self.font_10, WIDTH // 2 + ox)
+                draw_centered_text(draw, line1, y0 + 26, self.font_10, cx)
             if line2:
-                draw_centered_text(draw, line2, y0 + 36, self.font_10, WIDTH // 2 + ox)
+                draw_centered_text(draw, line2, y0 + 39, self.font_10, cx)
             return
 
         if mode == "non_audio":
-            draw.rounded_rectangle((6 + ox, y0 + 8, WIDTH - 7 + ox, y0 + 28), radius=3, outline="white")
-            draw_centered_text(draw, "NEPODPOROVÁNO", y0 + 12, self.font_11_bold, WIDTH // 2 + ox)
-            draw_centered_text(draw, "DVD / Datový disk", y0 + 36, self.font_11, WIDTH // 2 + ox)
+            cx = WIDTH // 2 + ox
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_warning_icon(draw, cx, y0 + 13)
+            draw_centered_text(draw, "NEPODPOROVÁNO", y0 + 25, self.font_11_bold, cx)
+            draw_centered_text(draw, "DVD / Datový disk", y0 + 39, self.font_10, cx)
             return
 
         if mode == "loading":
@@ -1088,18 +1133,27 @@ class OledDaemon:
             return
 
         if mode == "tray_open":
-            draw_centered_text(draw, "OTEVŘENÁ", y0 + 12, self.font_15, WIDTH // 2 + ox)
-            draw_centered_text(draw, "MECHANIKA", y0 + 32, self.font_15, WIDTH // 2 + ox)
+            cx = WIDTH // 2 + ox
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_eject_icon(draw, cx, y0 + 15)
+            draw_centered_text(draw, "OTEVŘENÁ", y0 + 27, self.font_11_bold, cx)
+            draw_centered_text(draw, "MECHANIKA", y0 + 40, self.font_10, cx)
             return
 
         if mode == "truly_empty":
             if now - self.last_empty_move >= EMPTY_SAVER_INTERVAL_SEC:
                 self.last_empty_move = now
                 step = int(now // EMPTY_SAVER_INTERVAL_SEC)
-                positions = [(12, 10), (42, 16), (20, 34), (48, 40), (14, 24)]
+                positions = [(8, 8), (22, 14), (10, 28), (24, 34), (12, 20)]
                 self.empty_saver_pos = positions[step % len(positions)]
             ex, ey = self.empty_saver_pos
-            draw.text((ex, Y_OFF + ey), "Žádné CD", font=self.font_15, fill="white")
+            draw_empty_cd_icon(draw, ex + 9, Y_OFF + ey + 9)
+            draw.text((ex + 22, Y_OFF + ey + 1), "Žádné CD", font=self.font_15, fill="white")
             return
 
         # Active player screen (playing, paused, stopped, loaded)
