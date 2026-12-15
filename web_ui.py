@@ -44,6 +44,10 @@ ENV_KEYS = (
     "OLED_CONTRAST",
     "OLED_PLAYBACK_DIM_SEC",
     "OLED_TIME_MODE",
+    "OLED_NIGHT_SCHEDULE_ENABLED",
+    "OLED_NIGHT_START",
+    "OLED_NIGHT_END",
+    "OLED_NIGHT_CONTRAST",
     "OLED_WEB_PORT",
     "CDPCORE_API_URL",
     "CD_DEVICE",
@@ -616,6 +620,28 @@ HTML_PAGE = r"""<!doctype html>
         </fieldset>
 
         <fieldset>
+          <legend>Plánovač nočního režimu</legend>
+          <div class="field-inline">
+            <input type="checkbox" id="OLED_NIGHT_SCHEDULE_ENABLED" name="OLED_NIGHT_SCHEDULE_ENABLED" value="1">
+            <label for="OLED_NIGHT_SCHEDULE_ENABLED">Automaticky snížit jas v nočním okně</label>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="OLED_NIGHT_START">Od (HH:MM)</label>
+              <input type="time" id="OLED_NIGHT_START" name="OLED_NIGHT_START" required>
+            </div>
+            <div class="field">
+              <label for="OLED_NIGHT_END">Do (HH:MM)</label>
+              <input type="time" id="OLED_NIGHT_END" name="OLED_NIGHT_END" required>
+            </div>
+          </div>
+          <div class="field">
+            <label for="OLED_NIGHT_CONTRAST">Noční jas displeje (1–255)</label>
+            <input type="number" id="OLED_NIGHT_CONTRAST" name="OLED_NIGHT_CONTRAST" min="1" max="255" required>
+          </div>
+        </fieldset>
+
+        <fieldset>
           <legend>CDPcore API, mechanika a obaly alb</legend>
           <div class="field">
             <label for="CDPCORE_API_URL">CDPcore Status URL</label>
@@ -806,6 +832,10 @@ HTML_PAGE = r"""<!doctype html>
           OLED_CONTRAST: document.getElementById('OLED_CONTRAST').value,
           OLED_PLAYBACK_DIM_SEC: document.getElementById('OLED_PLAYBACK_DIM_SEC').value.trim(),
           OLED_TIME_MODE: document.getElementById('OLED_TIME_MODE').value,
+          OLED_NIGHT_SCHEDULE_ENABLED: document.getElementById('OLED_NIGHT_SCHEDULE_ENABLED').checked ? '1' : '0',
+          OLED_NIGHT_START: document.getElementById('OLED_NIGHT_START').value,
+          OLED_NIGHT_END: document.getElementById('OLED_NIGHT_END').value,
+          OLED_NIGHT_CONTRAST: document.getElementById('OLED_NIGHT_CONTRAST').value.trim(),
           OLED_WEB_PORT: document.getElementById('OLED_WEB_PORT').value.trim(),
           CDPCORE_API_URL: document.getElementById('CDPCORE_API_URL').value.trim(),
           CD_DEVICE: document.getElementById('CD_DEVICE').value.trim(),
@@ -1110,6 +1140,10 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
         "OLED_CONTRAST": os.environ.get("OLED_CONTRAST", "70"),
         "OLED_PLAYBACK_DIM_SEC": os.environ.get("OLED_PLAYBACK_DIM_SEC", "15"),
         "OLED_TIME_MODE": os.environ.get("OLED_TIME_MODE", "elapsed"),
+        "OLED_NIGHT_SCHEDULE_ENABLED": os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0"),
+        "OLED_NIGHT_START": os.environ.get("OLED_NIGHT_START", "22:00"),
+        "OLED_NIGHT_END": os.environ.get("OLED_NIGHT_END", "07:00"),
+        "OLED_NIGHT_CONTRAST": os.environ.get("OLED_NIGHT_CONTRAST", "15"),
         "OLED_WEB_PORT": os.environ.get("OLED_WEB_PORT", "8090"),
         "CDPCORE_API_URL": os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status"),
         "CD_DEVICE": os.environ.get("CD_DEVICE", "/dev/sr0"),
