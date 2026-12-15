@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import subprocess
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +24,7 @@ from ir_control import (
 ENV_KEYS = (
     "OLED_I2C_PORT",
     "OLED_I2C_ADDRESS",
+    "OLED_I2C_FAST_MODE",
     "OLED_CONTRAST",
     "OLED_WEB_PORT",
     "CDPCORE_API_URL",
@@ -321,6 +325,10 @@ HTML_PAGE = r"""<!doctype html>
           <label for="OLED_CONTRAST">Jas displeje: <strong id="contrast-val">70</strong> / 255</label>
           <input type="range" id="OLED_CONTRAST" name="OLED_CONTRAST" min="1" max="255" value="70">
         </div>
+        <div class="field-inline">
+          <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
+          <label for="OLED_I2C_FAST_MODE">I2C Fast Mode (400 kHz – rychlejší animace, vyžaduje restart)</label>
+        </div>
       </fieldset>
 
       <fieldset>
@@ -485,6 +493,7 @@ HTML_PAGE = r"""<!doctype html>
         const payload = {
           OLED_I2C_PORT: document.getElementById('OLED_I2C_PORT').value.trim(),
           OLED_I2C_ADDRESS: document.getElementById('OLED_I2C_ADDRESS').value.trim(),
+          OLED_I2C_FAST_MODE: document.getElementById('OLED_I2C_FAST_MODE').checked ? '1' : '0',
           OLED_CONTRAST: document.getElementById('OLED_CONTRAST').value,
           OLED_WEB_PORT: document.getElementById('OLED_WEB_PORT').value.trim(),
           CDPCORE_API_URL: document.getElementById('CDPCORE_API_URL').value.trim(),
@@ -571,6 +580,7 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
     values: dict[str, str] = {
         "OLED_I2C_PORT": os.environ.get("OLED_I2C_PORT", "1"),
         "OLED_I2C_ADDRESS": os.environ.get("OLED_I2C_ADDRESS", "0x3C"),
+        "OLED_I2C_FAST_MODE": os.environ.get("OLED_I2C_FAST_MODE", "0"),
         "OLED_CONTRAST": os.environ.get("OLED_CONTRAST", "70"),
         "OLED_WEB_PORT": os.environ.get("OLED_WEB_PORT", "8090"),
         "CDPCORE_API_URL": os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status"),
@@ -596,6 +606,105 @@ def write_env_dict(env_path: Path, values: dict[str, str]) -> None:
     """Persist configuration values to .env."""
     lines = [f"{k}={values[k]}" for k in ENV_KEYS if k in values]
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+BOOT_ENV_CANDIDATES = (
+    "/boot/armbianEnv.txt",
+    "/boot/dietpiEnv.txt",
+    "/boot/orangepiEnv.txt",
+)
+
+
+def _detect_boot_env() -> Path:
+    """Return the first existing Armbian/DietPi/OrangePi boot env file."""
+    for candidate in BOOT_ENV_CANDIDATES:
+        path = Path(candidate)
+        if path.is_file():
+            return path
+    raise RuntimeError(
+        "Nenalezen žádný boot env soubor (" + ", ".join(BOOT_ENV_CANDIDATES) + ")."
+    )
+
+
+def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
+    """Configure 400 kHz I2C Fast Mode in Armbian/DietPi/OrangePi or RPi boot config."""
+    # 1. Raspberry Pi config.txt
+    for cfg_path in (Path("/boot/firmware/config.txt"), Path("/boot/config.txt")):
+        if cfg_path.is_file():
+            text = cfg_path.read_text(encoding="utf-8")
+            target = "dtparam=i2c_arm=on,i2c_arm_baudrate=400000" if enabled else "dtparam=i2c_arm=on"
+            new_text, n = re.subn(r"^dtparam=i2c_arm=.*$", target, text, flags=re.MULTILINE)
+            if n == 0 and enabled:
+                new_text = text.rstrip("\n") + f"\n{target}\n"
+            if new_text != text:
+                cfg_path.write_text(new_text, encoding="utf-8")
+                return "I2C Fast Mode v config.txt upraven (projevuje se po rebootu)."
+            return ""
+
+    # 2. Orange Pi / Armbian / DietPi (*Env.txt + /boot/overlay-user/*.dtbo)
+    boot_env = _detect_boot_env()
+    overlay_name = f"i2c{port}-fastmode"
+    overlay_dir = Path("/boot/overlay-user")
+    dtbo_path = overlay_dir / f"{overlay_name}.dtbo"
+
+    if enabled:
+        dtc = shutil.which("dtc")
+        if not dtc:
+            raise RuntimeError(
+                "Chybí 'dtc' (device-tree-compiler). Nainstaluj ho přes: sudo apt install device-tree-compiler"
+            )
+        dt_path = ""
+        of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
+        if of_node.exists():
+            resolved = str(of_node.resolve())
+            dt_base = "/sys/firmware/devicetree/base"
+            if resolved.startswith(dt_base):
+                dt_path = resolved[len(dt_base):]
+        if not dt_path:
+            alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
+            if alias_file.is_file():
+                dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        if dt_path:
+            target_line = f'  fragment@0 {{\n    target-path = "{dt_path}";\n'
+        else:
+            target_line = f"  fragment@0 {{\n    target = <&i2c{port}>;\n"
+        dts = (
+            "/dts-v1/;\n/plugin/;\n/ {\n"
+            f"{target_line}"
+            "    __overlay__ {\n      clock-frequency = <400000>;\n    };\n  };\n};\n"
+        )
+        os.makedirs(overlay_dir, exist_ok=True)
+        subprocess.run(
+            [dtc, "-@", "-I", "dts", "-O", "dtb", "-o", str(dtbo_path), "-"],
+            input=dts,
+            text=True,
+            check=True,
+        )
+    else:
+        dtbo_path.unlink(missing_ok=True)
+
+    original_text = boot_env.read_text(encoding="utf-8")
+    lines = original_text.splitlines()
+    found_uo = False
+    new_lines: list[str] = []
+    for line in lines:
+        if line.startswith("user_overlays="):
+            found_uo = True
+            items = [x for x in line.split("=", 1)[1].split() if x and x != overlay_name]
+            if enabled:
+                items.append(overlay_name)
+            if items:
+                new_lines.append("user_overlays=" + " ".join(items))
+        else:
+            new_lines.append(line)
+    if enabled and not found_uo:
+        new_lines.append(f"user_overlays={overlay_name}")
+
+    updated = "\n".join(new_lines) + "\n"
+    if updated != original_text:
+        boot_env.write_text(updated, encoding="utf-8")
+        return f"I2C Fast Mode (400 kHz) v {boot_env.name} upraven (projevuje se po rebootu)."
+    return ""
 
 
 class WebConfigServer:
@@ -679,16 +788,28 @@ class WebConfigServer:
                     return
 
                 if self.path == "/api/config":
-                    cfg = read_env_dict(parent.env_path)
+                    old_cfg = read_env_dict(parent.env_path)
+                    cfg = dict(old_cfg)
                     for key in ENV_KEYS:
                         if key in data and data[key] is not None:
                             cfg[key] = str(data[key]).strip()
                     write_env_dict(parent.env_path, cfg)
                     parent.on_config_saved(cfg)
-                    self._send_json({
-                        "ok": True,
-                        "message": "Nastavení uloženo do .env. Změna jasu a tokenů platí ihned; pro I2C/port restartuj službu.",
-                    })
+
+                    extra_msg = ""
+                    if cfg.get("OLED_I2C_FAST_MODE") != old_cfg.get("OLED_I2C_FAST_MODE"):
+                        try:
+                            port = int(cfg.get("OLED_I2C_PORT", "1"))
+                            enabled = cfg.get("OLED_I2C_FAST_MODE", "0") in ("1", "true", "yes")
+                            extra_msg = apply_i2c_fast_mode(port, enabled)
+                        except Exception as exc:
+                            self._send_json({"error": f"I2C Fast Mode chyba: {exc}"}, HTTPStatus.BAD_REQUEST)
+                            return
+
+                    msg = "Nastavení uloženo do .env."
+                    if extra_msg:
+                        msg = f"{msg} {extra_msg}"
+                    self._send_json({"ok": True, "message": msg})
                     return
 
                 if self.path == "/api/ir/keymap":
