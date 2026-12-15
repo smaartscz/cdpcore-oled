@@ -553,6 +553,7 @@ HTML_PAGE = r"""<!doctype html>
       <button type="button" class="tab-btn" role="tab" id="tab-features" aria-selected="false" aria-controls="panel-features">Funkce</button>
       <button type="button" class="tab-btn" role="tab" id="tab-diagnostics" aria-selected="false" aria-controls="panel-diagnostics">Diagnostika</button>
       <button type="button" class="tab-btn" role="tab" id="tab-ir" aria-selected="false" aria-controls="panel-ir">IR ovladač</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-update" aria-selected="false" aria-controls="panel-update">Aktualizace</button>
     </nav>
 
     <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
@@ -566,10 +567,6 @@ HTML_PAGE = r"""<!doctype html>
             <div class="actions" style="margin-block-start: 0.4rem;">
               <button type="button" id="clear-cache-btn">Vymazat cache</button>
               <button type="button" id="restart-svc-btn">Restartovat</button>
-              <select id="update-branch" aria-label="Větev pro aktualizaci" style="width: auto; max-width: 190px;">
-                <option value="main">main</option>
-              </select>
-              <button type="button" id="update-app-btn">Aktualizovat</button>
             </div>
           </div>
         </div>
@@ -811,6 +808,22 @@ HTML_PAGE = r"""<!doctype html>
           </div>
         </fieldset>
       </form>
+    </section>
+
+    <section id="panel-update" role="tabpanel" aria-labelledby="tab-update" hidden>
+      <fieldset>
+        <legend>Aktualizace z GitHubu</legend>
+        <p class="hint">Vyber větev z repozitáře GitHub, ze které se má aplikace aktualizovat a restartovat.</p>
+        <div class="field">
+          <label for="update-branch">Větev pro aktualizaci</label>
+          <div class="actions">
+            <select id="update-branch" aria-label="Větev pro aktualizaci" style="width: auto; min-width: 220px; max-width: 100%;">
+              <option value="main">main</option>
+            </select>
+            <button type="button" id="update-app-btn">Aktualizovat</button>
+          </div>
+        </div>
+      </fieldset>
     </section>
   </main>
 
