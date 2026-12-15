@@ -531,6 +531,7 @@ HTML_PAGE = r"""<!doctype html>
     <nav class="tabs" role="tablist" aria-label="Sekce nastavení">
       <button type="button" class="tab-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview">Přehled</button>
       <button type="button" class="tab-btn" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings">Nastavení</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-features" aria-selected="false" aria-controls="panel-features">Funkce</button>
       <button type="button" class="tab-btn" role="tab" id="tab-ir" aria-selected="false" aria-controls="panel-ir">IR ovladač</button>
     </nav>
 
@@ -611,15 +612,68 @@ HTML_PAGE = r"""<!doctype html>
             <label for="OLED_CONTRAST">Jas displeje: <strong id="contrast-val">70</strong> / 255</label>
             <input type="range" id="OLED_CONTRAST" name="OLED_CONTRAST" min="1" max="255" value="70">
           </div>
+          <div class="field-inline">
+            <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
+            <label for="OLED_I2C_FAST_MODE">I2C Fast Mode (400 kHz – rychlejší animace, vyžaduje reboot)</label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>CDPcore API &amp; mechanika</legend>
           <div class="field">
-            <label for="OLED_PLAYBACK_DIM_SEC">Noční / provozní útlum při přehrávání (s)</label>
-            <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-            <span class="hint">Po kolika sekundách přehrávání jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
+            <label for="CDPCORE_API_URL">CDPcore Status URL</label>
+            <input type="url" id="CDPCORE_API_URL" name="CDPCORE_API_URL" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="CD_DEVICE">CD mechanika</label>
+              <input type="text" id="CD_DEVICE" name="CD_DEVICE" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="OLED_WEB_PORT">Port WebGUI</label>
+              <input type="text" id="OLED_WEB_PORT" name="OLED_WEB_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>IR přijímač (hardware)</legend>
+          <div class="field-inline">
+            <input type="checkbox" id="IR_ENABLED" name="IR_ENABLED" value="1">
+            <label for="IR_ENABLED">Povolit IR ovládání</label>
           </div>
           <div class="field">
-            <label for="OLED_DISC_WELCOME_SEC">Uvítací karta při vložení CD (s)</label>
-            <input type="text" id="OLED_DISC_WELCOME_SEC" name="OLED_DISC_WELCOME_SEC" inputmode="decimal" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-            <span class="hint">Jak dlouho ukázat název alba a počet skladeb (<code>0</code> = vypnuto).</span>
+            <label for="IR_DEVICE">Vstupní zařízení (evdev)</label>
+            <select id="IR_DEVICE" name="IR_DEVICE">
+              <option value="">Automatická detekce (sunxi-ir / gpio_ir)</option>
+            </select>
+            <span class="hint">Seznam dostupných <code>/dev/input/event*</code> zařízení na Orange Pi.</span>
+          </div>
+        </fieldset>
+
+        <div class="actions">
+          <button type="submit" id="save-config-btn">Uložit nastavení</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="panel-features" role="tabpanel" aria-labelledby="tab-features" hidden>
+      <form id="features-form" aria-labelledby="features-heading">
+        <h2 id="features-heading" hidden>Volitelné funkce</h2>
+
+        <fieldset>
+          <legend>Chování displeje &amp; času</legend>
+          <div class="row-2">
+            <div class="field">
+              <label for="OLED_PLAYBACK_DIM_SEC">Útlum při přehrávání (s)</label>
+              <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <span class="hint">Jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
+            </div>
+            <div class="field">
+              <label for="OLED_DISC_WELCOME_SEC">Uvítací karta při vložení CD (s)</label>
+              <input type="text" id="OLED_DISC_WELCOME_SEC" name="OLED_DISC_WELCOME_SEC" inputmode="decimal" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <span class="hint">Doba zobrazení alba (<code>0</code> = vypnuto).</span>
+            </div>
           </div>
           <div class="field">
             <label for="OLED_TIME_MODE">Zobrazení času skladby</label>
@@ -627,10 +681,6 @@ HTML_PAGE = r"""<!doctype html>
               <option value="elapsed">Uplynulý čas (např. 02:10)</option>
               <option value="remaining">Zbývající čas (např. -03:13)</option>
             </select>
-          </div>
-          <div class="field-inline">
-            <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
-            <label for="OLED_I2C_FAST_MODE">I2C Fast Mode (400 kHz – rychlejší animace, vyžaduje reboot)</label>
           </div>
         </fieldset>
 
@@ -657,21 +707,7 @@ HTML_PAGE = r"""<!doctype html>
         </fieldset>
 
         <fieldset>
-          <legend>CDPcore API, mechanika a obaly alb</legend>
-          <div class="field">
-            <label for="CDPCORE_API_URL">CDPcore Status URL</label>
-            <input type="url" id="CDPCORE_API_URL" name="CDPCORE_API_URL" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-          </div>
-          <div class="row-2">
-            <div class="field">
-              <label for="CD_DEVICE">CD mechanika</label>
-              <input type="text" id="CD_DEVICE" name="CD_DEVICE" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-            </div>
-            <div class="field">
-              <label for="OLED_WEB_PORT">Port WebGUI</label>
-              <input type="text" id="OLED_WEB_PORT" name="OLED_WEB_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-            </div>
-          </div>
+          <legend>Obaly alb (Discogs)</legend>
           <div class="field">
             <label for="DISCOGS_TOKEN">Discogs Token (volitelné)</label>
             <input type="password" id="DISCOGS_TOKEN" name="DISCOGS_TOKEN" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
@@ -679,23 +715,8 @@ HTML_PAGE = r"""<!doctype html>
           </div>
         </fieldset>
 
-        <fieldset>
-          <legend>IR přijímač (hardware)</legend>
-          <div class="field-inline">
-            <input type="checkbox" id="IR_ENABLED" name="IR_ENABLED" value="1">
-            <label for="IR_ENABLED">Povolit IR ovládání</label>
-          </div>
-          <div class="field">
-            <label for="IR_DEVICE">Vstupní zařízení (evdev)</label>
-            <select id="IR_DEVICE" name="IR_DEVICE">
-              <option value="">Automatická detekce (sunxi-ir / gpio_ir)</option>
-            </select>
-            <span class="hint">Seznam dostupných <code>/dev/input/event*</code> zařízení na Orange Pi.</span>
-          </div>
-        </fieldset>
-
         <div class="actions">
-          <button type="submit" id="save-config-btn">Uložit nastavení</button>
+          <button type="submit" id="save-features-btn">Uložit funkce</button>
         </div>
       </form>
 
@@ -835,9 +856,7 @@ HTML_PAGE = r"""<!doctype html>
       }
     }
 
-    configForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const btn = document.getElementById('save-config-btn');
+    async function submitConfigForm(btn) {
       btn.disabled = true;
       try {
         const payload = {
@@ -872,6 +891,16 @@ HTML_PAGE = r"""<!doctype html>
       } finally {
         btn.disabled = false;
       }
+    }
+
+    configForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitConfigForm(document.getElementById('save-config-btn'));
+    });
+
+    document.getElementById('features-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitConfigForm(document.getElementById('save-features-btn'));
     });
 
     document.getElementById('add-row-btn').addEventListener('click', () => {
