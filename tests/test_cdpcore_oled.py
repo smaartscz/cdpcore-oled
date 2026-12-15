@@ -250,8 +250,14 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
             # Ejecting/empty resets welcome memory so re-inserting triggers it again
             daemon.status_data = {"state": "idle"}
-            daemon.render(now + 4.0, "truly_empty")
+            daemon.render(now + 5.0, "truly_empty")
             self.assertIsNone(daemon._last_welcome_disc)
+
+            # Setting OLED_DISC_WELCOME_SEC=0 disables welcome card
+            daemon.apply_runtime_config({"OLED_DISC_WELCOME_SEC": "0"})
+            daemon.status_data = {"state": "playing", "disc_id": "DISC_XYZ", "album": "Test", "tracks_total": 5}
+            daemon.render(now + 6.0, "playing")
+            self.assertEqual(daemon.disc_welcome_until, 0.0)
 
     def test_night_schedule_window_and_contrast(self) -> None:
         from datetime import datetime

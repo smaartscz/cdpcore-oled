@@ -44,6 +44,7 @@ ENV_KEYS = (
     "OLED_I2C_FAST_MODE",
     "OLED_CONTRAST",
     "OLED_PLAYBACK_DIM_SEC",
+    "OLED_DISC_WELCOME_SEC",
     "OLED_TIME_MODE",
     "OLED_NIGHT_SCHEDULE_ENABLED",
     "OLED_NIGHT_START",
@@ -616,6 +617,11 @@ HTML_PAGE = r"""<!doctype html>
             <span class="hint">Po kolika sekundách přehrávání jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
           </div>
           <div class="field">
+            <label for="OLED_DISC_WELCOME_SEC">Uvítací karta při vložení CD (s)</label>
+            <input type="text" id="OLED_DISC_WELCOME_SEC" name="OLED_DISC_WELCOME_SEC" inputmode="decimal" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            <span class="hint">Jak dlouho ukázat název alba a počet skladeb (<code>0</code> = vypnuto).</span>
+          </div>
+          <div class="field">
             <label for="OLED_TIME_MODE">Zobrazení času skladby</label>
             <select id="OLED_TIME_MODE" name="OLED_TIME_MODE">
               <option value="elapsed">Uplynulý čas (např. 02:10)</option>
@@ -840,6 +846,7 @@ HTML_PAGE = r"""<!doctype html>
           OLED_I2C_FAST_MODE: document.getElementById('OLED_I2C_FAST_MODE').checked ? '1' : '0',
           OLED_CONTRAST: document.getElementById('OLED_CONTRAST').value,
           OLED_PLAYBACK_DIM_SEC: document.getElementById('OLED_PLAYBACK_DIM_SEC').value.trim(),
+          OLED_DISC_WELCOME_SEC: document.getElementById('OLED_DISC_WELCOME_SEC').value.trim(),
           OLED_TIME_MODE: document.getElementById('OLED_TIME_MODE').value,
           OLED_NIGHT_SCHEDULE_ENABLED: document.getElementById('OLED_NIGHT_SCHEDULE_ENABLED').checked ? '1' : '0',
           OLED_NIGHT_START: document.getElementById('OLED_NIGHT_START').value,
@@ -1179,6 +1186,7 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
         "OLED_I2C_FAST_MODE": os.environ.get("OLED_I2C_FAST_MODE", "0"),
         "OLED_CONTRAST": os.environ.get("OLED_CONTRAST", "70"),
         "OLED_PLAYBACK_DIM_SEC": os.environ.get("OLED_PLAYBACK_DIM_SEC", "15"),
+        "OLED_DISC_WELCOME_SEC": os.environ.get("OLED_DISC_WELCOME_SEC", "4.5"),
         "OLED_TIME_MODE": os.environ.get("OLED_TIME_MODE", "elapsed"),
         "OLED_NIGHT_SCHEDULE_ENABLED": os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0"),
         "OLED_NIGHT_START": os.environ.get("OLED_NIGHT_START", "22:00"),

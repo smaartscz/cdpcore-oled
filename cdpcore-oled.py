@@ -657,6 +657,10 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
         )
+        self.disc_welcome_sec = max(
+            0.0,
+            float(os.environ.get("OLED_DISC_WELCOME_SEC", str(DISC_WELCOME_SEC))),
+        )
         raw_time_mode = os.environ.get("OLED_TIME_MODE", "elapsed").strip().lower()
         self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
@@ -844,6 +848,13 @@ class OledDaemon:
         if "OLED_PLAYBACK_DIM_SEC" in cfg:
             try:
                 self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
+            except ValueError:
+                pass
+        if "OLED_DISC_WELCOME_SEC" in cfg:
+            try:
+                self.disc_welcome_sec = max(0.0, float(cfg["OLED_DISC_WELCOME_SEC"]))
+                if self.disc_welcome_sec == 0.0:
+                    self.disc_welcome_until = 0.0
             except ValueError:
                 pass
         if "OLED_TIME_MODE" in cfg:
@@ -1458,8 +1469,9 @@ class OledDaemon:
         welcome_key = (disc_id, album, artist, int(total or 0))
         if (disc_id or album) and welcome_key != self._last_welcome_disc:
             self._last_welcome_disc = welcome_key
-            self.disc_welcome_start = now
-            self.disc_welcome_until = now + DISC_WELCOME_SEC
+            if self.disc_welcome_sec > 0:
+                self.disc_welcome_start = now
+                self.disc_welcome_until = now + self.disc_welcome_sec
 
         if mode == "paused":
             cx = WIDTH // 2 + ox
@@ -1535,7 +1547,7 @@ class OledDaemon:
                 )
             if total:
                 draw.text((rx, y0 + 31), format_track_count_cs(int(total)), font=self.font_10, fill="white")
-            rem_ratio = max(0.0, min(1.0, (self.disc_welcome_until - now) / DISC_WELCOME_SEC))
+            rem_ratio = max(0.0, min(1.0, (self.disc_welcome_until - now) / max(0.1, self.disc_welcome_sec)))
             bar_x0 = ox + 1
             bar_x1 = WIDTH - 2
             bar_y = y0 + 50
