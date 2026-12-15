@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Linux evdev IR remote receiver for Orange Pi / Armbian."""
+"""Pure-Python Linux evdev (/dev/input/event*) IR receiver for Orange Pi / Armbian."""
 
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -13,11 +15,46 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
-    import evdev
-    from evdev import ecodes
-except ImportError:  # pragma: no cover - optional / non-Linux fallback
-    evdev = None  # type: ignore[assignment]
-    ecodes = None  # type: ignore[assignment]
+    import fcntl
+except ImportError:  # pragma: no cover - non-Linux development fallback
+    fcntl = None  # type: ignore[assignment]
+
+# Linux input subsystem constants (<linux/input.h>, <linux/input-event-codes.h>)
+EV_KEY = 0x01
+EV_MSC = 0x04
+MSC_SCAN = 0x04
+
+# _IOC(_IOC_READ=2, 'E'=0x45, 0x06, len=256)
+EVIOCGNAME_256 = (2 << 30) | (256 << 16) | (ord("E") << 8) | 0x06
+
+IS_64BIT = struct.calcsize("l") == 8
+INPUT_EVENT_FMT = "llHHi" if IS_64BIT else "IIHHi"
+INPUT_EVENT_SIZE = struct.calcsize(INPUT_EVENT_FMT)
+
+KEY_CODE_NAMES: dict[int, str] = {
+    103: "KEY_UP",
+    105: "KEY_LEFT",
+    106: "KEY_RIGHT",
+    108: "KEY_DOWN",
+    113: "KEY_MUTE",
+    114: "KEY_VOLUMEDOWN",
+    115: "KEY_VOLUMEUP",
+    116: "KEY_POWER",
+    119: "KEY_PAUSE",
+    128: "KEY_STOP",
+    161: "KEY_EJECTCD",
+    162: "KEY_EJECTCLOSECD",
+    163: "KEY_NEXTSONG",
+    164: "KEY_PLAYPAUSE",
+    165: "KEY_PREVIOUSSONG",
+    166: "KEY_STOPCD",
+    168: "KEY_REWIND",
+    200: "KEY_PLAYCD",
+    201: "KEY_PAUSECD",
+    207: "KEY_PLAY",
+    208: "KEY_FASTFORWARD",
+    352: "KEY_OK",
+}
 
 IR_NAME_HINTS = ("sunxi-ir", "gpio_ir", "ir_recv", "lirc", "ir")
 
@@ -44,25 +81,38 @@ DEFAULT_KEYMAP: dict[str, str] = {
 REPEATABLE_ACTIONS = frozenset({"volume_up", "volume_down", "seek_fwd", "seek_back"})
 
 
+def _read_device_name(path: str) -> str:
+    """Query evdev device name via EVIOCGNAME ioctl."""
+    if fcntl is None:
+        return ""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        buf = bytearray(256)
+        fcntl.ioctl(fd, EVIOCGNAME_256, buf, True)
+        return buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def list_input_devices() -> list[tuple[str, str]]:
     """Return list of (path, name) for all readable /dev/input/event* devices."""
-    if evdev is None:
-        return []
     devices: list[tuple[str, str]] = []
-    for path in sorted(evdev.list_devices()):
-        try:
-            dev = evdev.InputDevice(path)
-            devices.append((path, dev.name))
-            dev.close()
-        except OSError:
-            continue
+    for path in sorted(glob.glob("/dev/input/event*")):
+        name = _read_device_name(path)
+        if name:
+            devices.append((path, name))
     return devices
 
 
 def find_ir_device(configured_path: str = "") -> str | None:
     """Return configured IR device path or auto-detect Orange Pi IR receiver."""
-    if evdev is None:
-        return None
     if configured_path:
         return configured_path if os.path.exists(configured_path) else None
 
@@ -98,7 +148,7 @@ def save_ir_keymap(path: Path, keymap: dict[str, str]) -> None:
 
 
 class IrController:
-    """Background listener reading IR key events from Linux evdev."""
+    """Background listener reading IR key events from Linux /dev/input/event*."""
 
     def __init__(
         self,
@@ -125,7 +175,7 @@ class IrController:
             return dict(self._last_event)
 
     def start(self) -> None:
-        if evdev is None or self._thread is not None:
+        if fcntl is None or self._thread is not None:
             return
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
@@ -143,7 +193,6 @@ class IrController:
             }
 
     def _dispatch_code(self, key_name: str, scancode: str, value: int) -> None:
-        # value: 1 = press, 2 = hold/repeat, 0 = release
         if value == 0:
             return
         with self._event_lock:
@@ -167,38 +216,29 @@ class IrController:
             if not path:
                 self._stop_event.wait(3.0)
                 continue
-            dev = None
+            dev_name = _read_device_name(path) or path
             try:
-                dev = evdev.InputDevice(path)
-                for event in dev.read_loop():
-                    if self._stop_event.is_set():
-                        break
-                    if event.type == ecodes.EV_MSC and event.code == ecodes.MSC_SCAN:
-                        sc = f"0x{event.value:x}"
-                        with self._event_lock:
-                            self._last_scancode = sc
-                        self._record_event("", sc, dev.name)
-                        self._dispatch_code("", sc, 1)
-                        continue
-                    if event.type != ecodes.EV_KEY:
-                        continue
-                    key_name = ecodes.KEY.get(event.code)
-                    if isinstance(key_name, list):
-                        key_name = key_name[0]
-                    key_str = key_name if isinstance(key_name, str) else f"CODE_{event.code}"
-                    with self._event_lock:
-                        sc = self._last_scancode
-                    if event.value == 1:
-                        self._record_event(key_str, sc, dev.name)
-                    self._dispatch_code(key_str, sc, event.value)
+                with open(path, "rb") as fh:
+                    while not self._stop_event.is_set():
+                        raw = fh.read(INPUT_EVENT_SIZE)
+                        if not raw or len(raw) < INPUT_EVENT_SIZE:
+                            break
+                        _sec, _usec, ev_type, ev_code, ev_val = struct.unpack(INPUT_EVENT_FMT, raw)
+                        if ev_type == EV_MSC and ev_code == MSC_SCAN:
+                            sc = f"0x{ev_val:x}"
+                            with self._event_lock:
+                                self._last_scancode = sc
+                            self._record_event("", sc, dev_name)
+                            self._dispatch_code("", sc, 1)
+                        elif ev_type == EV_KEY:
+                            key_str = KEY_CODE_NAMES.get(ev_code, f"CODE_{ev_code}")
+                            with self._event_lock:
+                                sc = self._last_scancode
+                            if ev_val == 1:
+                                self._record_event(key_str, sc, dev_name)
+                            self._dispatch_code(key_str, sc, ev_val)
             except OSError:
                 self._stop_event.wait(2.0)
-            finally:
-                if dev is not None:
-                    try:
-                        dev.close()
-                    except OSError:
-                        pass
 
 
 def _cli() -> int:
@@ -207,10 +247,6 @@ def _cli() -> int:
     parser.add_argument("--test", action="store_true", help="Print live IR events")
     parser.add_argument("--device", default="", help="Override /dev/input/eventX")
     args = parser.parse_args()
-
-    if evdev is None:
-        print("Chyba: knihovna 'evdev' není nainstalovaná (pip install evdev).", file=sys.stderr)
-        return 1
 
     if args.list:
         for path, name in list_input_devices():
@@ -222,19 +258,22 @@ def _cli() -> int:
         print("IR zařízení nenalezeno. Zkus --list nebo zadej --device /dev/input/eventX.", file=sys.stderr)
         return 1
 
-    dev = evdev.InputDevice(path)
-    print(f"Naslouchám na {path} ({dev.name}) — mačkej tlačítka na ovladači (Ctrl+C pro konec)...")
+    dev_name = _read_device_name(path) or path
+    print(f"Naslouchám na {path} ({dev_name}) — mačkej tlačítka na ovladači (Ctrl+C pro konec)...")
     try:
-        for event in dev.read_loop():
-            if event.type == ecodes.EV_MSC and event.code == ecodes.MSC_SCAN:
-                print(f"  [SCAN] 0x{event.value:x}")
-            elif event.type == ecodes.EV_KEY:
-                key_name = ecodes.KEY.get(event.code, f"CODE_{event.code}")
-                print(f"  [KEY]  {key_name} (value={event.value})")
+        with open(path, "rb") as fh:
+            while True:
+                raw = fh.read(INPUT_EVENT_SIZE)
+                if not raw or len(raw) < INPUT_EVENT_SIZE:
+                    break
+                _sec, _usec, ev_type, ev_code, ev_val = struct.unpack(INPUT_EVENT_FMT, raw)
+                if ev_type == EV_MSC and ev_code == MSC_SCAN:
+                    print(f"  [SCAN] 0x{ev_val:x}")
+                elif ev_type == EV_KEY:
+                    key_str = KEY_CODE_NAMES.get(ev_code, f"CODE_{ev_code}")
+                    print(f"  [KEY]  {key_str} (value={ev_val})")
     except KeyboardInterrupt:
         return 0
-    finally:
-        dev.close()
     return 0
 
 
