@@ -1115,14 +1115,11 @@ class OledDaemon:
                 cd_angle,
             )
 
-        # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or BUF / PŘIPR.)
+        # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or PŘIPR.)
         buffering = bool(self.status_data.get("buffering", False))
         icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
         draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
-        if buffering:
-            dots = "." * (int(now * 3) % 4)
-            top_right = f"BUF{dots}"
-        elif mode in ("stopped", "loaded"):
+        if mode in ("stopped", "loaded"):
             top_right = "PŘIPR."
         else:
             top_right = format_mmss(position)
