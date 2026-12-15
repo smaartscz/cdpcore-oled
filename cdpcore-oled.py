@@ -377,8 +377,8 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
     device.contrast(140)
 
     cx = WIDTH // 2
-    cy = Y_OFF + (HEIGHT - Y_OFF) // 2
-    full_left, full_top, full_right, full_bottom = 0, Y_OFF, WIDTH - 1, HEIGHT - 1
+    cy = HEIGHT // 2 + Y_OFF // 2
+    full_left, full_top, full_right, full_bottom = 8, 9, 120, 55
     label = "Vypínám..."
 
     def run_phase(duration: float, render_fn: Any) -> None:
@@ -396,7 +396,7 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
         with canvas(device) as draw:
             draw.rounded_rectangle(
                 (full_left, full_top, full_right, full_bottom),
-                radius=6,
+                radius=4,
                 outline="white",
                 fill="black",
             )
@@ -412,7 +412,7 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
             else:
                 draw.rounded_rectangle(
                     (full_left, cy - half_h, full_right, cy + half_h),
-                    radius=min(6, half_h),
+                    radius=min(4, half_h),
                     outline="white",
                     fill="black",
                 )
