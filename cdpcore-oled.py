@@ -872,10 +872,14 @@ class OledDaemon:
         msgs: list[Any] = []
 
         for page in range(8):
+            page_raw = raw[page * 128 : (page + 1) * 128]
+            if page_raw == self._last_pages[page]:
+                continue
+            self._last_pages[page] = page_raw
+
             page_buf = bytearray(WIDTH)
-            base_row = page * 8
             for col_byte in range(row_bytes):
-                rows = [raw[(base_row + r) * row_bytes + col_byte] for r in range(8)]
+                rows = [page_raw[r * row_bytes + col_byte] for r in range(8)]
                 for bit in range(8):
                     mask = 0x80 >> bit
                     val = 0
@@ -885,10 +889,6 @@ class OledDaemon:
                     page_buf[col_byte * 8 + bit] = val
 
             page_bytes = bytes(page_buf)
-            if page_bytes == self._last_pages[page]:
-                continue
-            self._last_pages[page] = page_bytes
-
             if use_rdwr:
                 msgs.append(i2c_msg.write(self.i2c_addr, bytes((0x00, 0xB0 + page, 0x02, 0x10))))
                 msgs.append(i2c_msg.write(self.i2c_addr, b"\x40" + page_bytes))

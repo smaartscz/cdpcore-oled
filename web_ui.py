@@ -651,9 +651,18 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
             raise RuntimeError(
                 "Chybí 'dtc' (device-tree-compiler). Nainstaluj ho přes: sudo apt install device-tree-compiler"
             )
-        alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
-        if alias_file.is_file():
-            dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        dt_path = ""
+        of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
+        if of_node.exists():
+            resolved = str(of_node.resolve())
+            dt_base = "/sys/firmware/devicetree/base"
+            if resolved.startswith(dt_base):
+                dt_path = resolved[len(dt_base):]
+        if not dt_path:
+            alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
+            if alias_file.is_file():
+                dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        if dt_path:
             target_line = f'  fragment@0 {{\n    target-path = "{dt_path}";\n'
         else:
             target_line = f"  fragment@0 {{\n    target = <&i2c{port}>;\n"
