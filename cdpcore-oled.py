@@ -310,22 +310,20 @@ def draw_warning_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
 
 
 def draw_disconnected_drive_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
-    """Draw a 26x24 optical drive icon with an unplugged cable indicator."""
-    # Optical drive bezel + disc slot + eject indicator
+    """Draw a 28x22 crossed-out optical drive icon."""
+    # Optical drive front bezel, disc tray slot, LED and eject button
     draw.rounded_rectangle(
-        (cx - 13, cy - 11, cx + 13, cy + 1),
+        (cx - 13, cy - 9, cx + 13, cy + 9),
         radius=2,
         outline="white",
         fill="black",
     )
-    draw.line((cx - 9, cy - 7, cx + 9, cy - 7), fill="white", width=1)
-    draw.rectangle((cx + 7, cy - 3, cx + 10, cy - 2), fill="white")
-    # Unplugged cable with X gap underneath
-    draw.line((cx - 12, cy + 8, cx - 5, cy + 8), fill="white", width=1)
-    draw.line((cx - 2, cy + 5, cx + 2, cy + 11), fill="white", width=1)
-    draw.line((cx - 2, cy + 11, cx + 2, cy + 5), fill="white", width=1)
-    draw.rectangle((cx + 5, cy + 6, cx + 8, cy + 10), fill="white")
-    draw.line((cx + 8, cy + 8, cx + 12, cy + 8), fill="white", width=1)
+    draw.rectangle((cx - 9, cy - 5, cx + 9, cy - 2), outline="white", fill="black")
+    draw.rectangle((cx - 9, cy + 3, cx - 7, cy + 5), fill="white")
+    draw.rectangle((cx + 5, cy + 3, cx + 10, cy + 5), fill="white")
+    # Diagonal slash across the drive
+    draw.line((cx - 14, cy + 11, cx + 14, cy - 11), fill="black", width=4)
+    draw.line((cx - 14, cy + 11, cx + 14, cy - 11), fill="white", width=2)
 
 
 def draw_scrolling_text(
