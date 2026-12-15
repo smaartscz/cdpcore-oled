@@ -957,6 +957,24 @@ class OledDaemon:
         position = float(self.status_data.get("position") or self.status_data.get("elapsed") or 0)
         duration = float(self.status_data.get("duration") or 0)
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
+        track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
+
+        if mode == "paused":
+            cx = WIDTH // 2 + ox
+            with canvas(self.device) as draw:
+                draw.rounded_rectangle(
+                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                    radius=4,
+                    outline="white",
+                    fill="black",
+                )
+                # Large pause icon (two 6x16 bars)
+                draw.rectangle((cx - 9, y0 + 8, cx - 3, y0 + 24), fill="white")
+                draw.rectangle((cx + 3, y0 + 8, cx + 9, y0 + 24), fill="white")
+                draw_centered_text(draw, "POZASTAVENO", y0 + 28, self.font_11_bold, cx)
+                info = f"{track_label}  {format_mmss(position)}/{format_mmss(duration)}"
+                draw_centered_text(draw, info, y0 + 42, self.font_10, cx)
+            return
 
         cover_key = (artist, album, total)
         cover_bmp = self.ensure_cover_for_album(cover_key, artist, album)
@@ -967,7 +985,6 @@ class OledDaemon:
             self.scroll_start = now
         scroll_elapsed = now - self.scroll_start
 
-        track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
         rx = ox + COVER_BOX_SIZE + 4
         max_w = max(16, WIDTH - rx - 1)
         cover_y = y0 + 2
