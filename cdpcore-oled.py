@@ -636,6 +636,8 @@ class OledDaemon:
         self.last_playback_activity = time.monotonic()
         self._last_playback_track: Any = None
         self._last_pages: list[bytes | None] = [None] * 8
+        self._preview_lock = threading.Lock()
+        self._last_frame_image: Image.Image | None = None
 
         self.orbit_start = time.monotonic()
         self.last_scroll_key: tuple[str, str] = ("", "")
@@ -675,6 +677,7 @@ class OledDaemon:
             get_status=self.get_web_status,
             on_clear_cache=self.clear_all_cover_cache,
             on_upload_cover=self.upload_custom_cover,
+            get_preview_png=self.get_preview_png,
         )
         self.web_server.start()
 
@@ -750,6 +753,18 @@ class OledDaemon:
                 pass
 
         threading.Thread(target=post_worker, daemon=True).start()
+
+    def get_preview_png(self) -> bytes:
+        """Render current 128x64 OLED frame scaled 3x as crisp PNG bytes."""
+        with self._preview_lock:
+            if self.is_asleep or self._last_frame_image is None:
+                img = Image.new("1", (WIDTH, HEIGHT), 0)
+            else:
+                img = self._last_frame_image
+        scaled = img.resize((WIDTH * 3, HEIGHT * 3), Image.Resampling.NEAREST)
+        buf = BytesIO()
+        scaled.save(buf, format="PNG")
+        return buf.getvalue()
 
     def get_web_status(self) -> dict[str, Any]:
         """Return live daemon & cover cache status for the WebGUI."""
@@ -1087,6 +1102,8 @@ class OledDaemon:
         frame = Image.new("1", (WIDTH, HEIGHT), 0)
         draw = ImageDraw.Draw(frame)
         self._draw_frame(draw, now, mode)
+        with self._preview_lock:
+            self._last_frame_image = frame
         self._flush_dirty_pages(frame.tobytes())
 
     def _flush_dirty_pages(self, raw: bytes) -> None:
