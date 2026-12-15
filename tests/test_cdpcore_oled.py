@@ -244,6 +244,12 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     self.assertEqual(st["state"], "playing")
                     self.assertEqual(st["cache_count"], 2)
 
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/diagnostics", timeout=2) as resp:
+                    diag = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("services", diag)
+                    self.assertIn("i2c", diag)
+                    self.assertIn("cd_drive", diag)
+
                 with urllib.request.urlopen("http://127.0.0.1:18099/api/preview.png?t=1", timeout=2) as resp:
                     self.assertEqual(resp.headers.get("Content-Type"), "image/png")
                     self.assertTrue(resp.read().startswith(b"\x89PNG"))

@@ -371,6 +371,33 @@ HTML_PAGE = r"""<!doctype html>
       font-weight: 600;
       padding-block: 0.25rem;
     }
+
+    .diag-grid {
+      display: grid;
+      grid-template-columns: minmax(120px, auto) 1fr;
+      gap: 0.45rem 0.9rem;
+      align-items: center;
+      margin-block-start: 0.65rem;
+      font-size: 0.92rem;
+    }
+
+    .diag-label {
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 0.12rem 0.48rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      margin-inline-end: 0.35rem;
+    }
+
+    .pill.ok { background: var(--ok-bg); }
+    .pill.err { background: var(--err-bg); }
   </style>
 </head>
 <body>
@@ -408,6 +435,15 @@ HTML_PAGE = r"""<!doctype html>
             <div class="actions">
               <input type="file" id="cover-file" accept="image/*" style="max-width: 320px;">
               <button type="button" id="upload-cover-btn">Nahrát obal</button>
+            </div>
+          </div>
+        </details>
+        <details class="cover-upload" id="diagnostics-details">
+          <summary>Systémová diagnostika</summary>
+          <div style="margin-block-start: 0.65rem;">
+            <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
+            <div id="diag-content" class="diag-grid" aria-live="polite">
+              <span class="diag-label">Stav</span><span>Klikni pro načtení…</span>
             </div>
           </div>
         </details>
@@ -750,6 +786,44 @@ HTML_PAGE = r"""<!doctype html>
       }
     });
 
+    function pillHtml(label, ok) {
+      const cls = ok === true ? 'ok' : (ok === false ? 'err' : '');
+      return `<span class="pill ${cls}">${label}</span>`;
+    }
+
+    async function loadDiagnostics() {
+      const box = document.getElementById('diag-content');
+      box.innerHTML = '<span class="diag-label">Načítám…</span><span></span>';
+      try {
+        const res = await fetch('/api/diagnostics');
+        const d = await res.json();
+        const svcHtml = Object.entries(d.services || {})
+          .map(([name, st]) => pillHtml(`${name.replace('cdpcore-', '').replace('.service', '')}: ${st}`, st === 'active' ? true : (st === 'unknown' ? null : false)))
+          .join('');
+        const drive = d.cd_drive || {};
+        const driveHtml = pillHtml(`${drive.device || '/dev/sr0'}: ${drive.present ? 'připojena' : 'nenalezena'}`, !!drive.present);
+        const i2c = d.i2c || {};
+        const i2cText = i2c.freq_hz ? `i2c-${i2c.port} (${Math.round(i2c.freq_hz / 1000)} kHz)` : `i2c-${i2c.port ?? '?'} (výchozí / 100 kHz)`;
+        const devs = (d.input_devices || []).map(x => `${x.name || x.path}`).join(', ') || 'žádné';
+        const tempText = (d.soc_temp_c !== null && d.soc_temp_c !== undefined) ? `${d.soc_temp_c} °C` : '—';
+        box.innerHTML = [
+          `<span class="diag-label">Služby</span><span>${svcHtml || '—'}</span>`,
+          `<span class="diag-label">Verze</span><span><code>${d.git_version || '—'}</code></span>`,
+          `<span class="diag-label">Teplota SoC</span><span>${tempText}</span>`,
+          `<span class="diag-label">I2C sběrnice</span><span>${i2cText}</span>`,
+          `<span class="diag-label">CD mechanika</span><span>${driveHtml}</span>`,
+          `<span class="diag-label">IR vstupy</span><span>${devs}</span>`,
+        ].join('');
+      } catch (err) {
+        box.innerHTML = `<span class="diag-label">Chyba</span><span>${err.message}</span>`;
+      }
+    }
+
+    document.getElementById('diagnostics-details').addEventListener('toggle', (e) => {
+      if (e.target.open) loadDiagnostics();
+    });
+    document.getElementById('refresh-diag-btn').addEventListener('click', loadDiagnostics);
+
     setInterval(refreshStatus, 2000);
     setInterval(() => {
       const img = document.getElementById('oled-preview');
@@ -832,6 +906,90 @@ def _detect_boot_env() -> Path:
     )
 
 
+def _resolve_i2c_dt_path(port: int) -> str:
+    """Resolve the Linux device-tree node path for an I2C bus port."""
+    of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
+    if of_node.exists():
+        resolved = str(of_node.resolve())
+        dt_base = "/sys/firmware/devicetree/base"
+        if resolved.startswith(dt_base):
+            return resolved[len(dt_base):]
+    alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
+    if alias_file.is_file():
+        return alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+    return ""
+
+
+def collect_system_diagnostics(app_dir: Path, env_path: Path) -> dict[str, Any]:
+    """Collect service health, version, thermal, I2C, drive, and IR input diagnostics."""
+    services: dict[str, str] = {}
+    systemctl = shutil.which("systemctl")
+    for svc in ("cdpcore-oled.service", "cdpcore-oled-ir.service", "cdpcore-oled-web.service"):
+        if not systemctl:
+            services[svc] = "unknown"
+            continue
+        try:
+            res = subprocess.run(
+                [systemctl, "is-active", svc],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            services[svc] = res.stdout.strip() or ("active" if res.returncode == 0 else "inactive")
+        except (OSError, subprocess.SubprocessError):
+            services[svc] = "unknown"
+
+    git_version = "unknown"
+    git_bin = shutil.which("git")
+    if git_bin and (app_dir / ".git").exists():
+        try:
+            branch = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+            commit = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--short", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+            git_version = f"{branch} @ {commit}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    soc_temp_c: float | None = None
+    temp_file = Path("/sys/class/thermal/thermal_zone0/temp")
+    if temp_file.is_file():
+        try:
+            soc_temp_c = round(int(temp_file.read_text(encoding="utf-8").strip()) / 1000.0, 1)
+        except (OSError, ValueError):
+            pass
+
+    cfg = read_env_dict(env_path)
+    try:
+        i2c_port = int(cfg.get("OLED_I2C_PORT", "1"))
+    except ValueError:
+        i2c_port = 1
+    freq_hz: int | None = None
+    dt_path = _resolve_i2c_dt_path(i2c_port)
+    if dt_path:
+        freq_file = Path("/proc/device-tree" + dt_path + "/clock-frequency")
+        if freq_file.is_file():
+            raw = freq_file.read_bytes()
+            if len(raw) == 4:
+                freq_hz = int.from_bytes(raw, "big")
+
+    cd_device = cfg.get("CD_DEVICE", "/dev/sr0")
+    return {
+        "services": services,
+        "git_version": git_version,
+        "soc_temp_c": soc_temp_c,
+        "i2c": {"port": i2c_port, "freq_hz": freq_hz},
+        "cd_drive": {"device": cd_device, "present": os.path.exists(cd_device)},
+        "input_devices": list_input_devices(),
+    }
+
+
 def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
     """Configure 400 kHz I2C Fast Mode in Armbian/DietPi/OrangePi or RPi boot config."""
     # 1. Raspberry Pi config.txt
@@ -859,17 +1017,7 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
             raise RuntimeError(
                 "Chybí 'dtc' (device-tree-compiler). Nainstaluj ho přes: sudo apt install device-tree-compiler"
             )
-        dt_path = ""
-        of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
-        if of_node.exists():
-            resolved = str(of_node.resolve())
-            dt_base = "/sys/firmware/devicetree/base"
-            if resolved.startswith(dt_base):
-                dt_path = resolved[len(dt_base):]
-        if not dt_path:
-            alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
-            if alias_file.is_file():
-                dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        dt_path = _resolve_i2c_dt_path(port)
         if dt_path:
             target_line = f'  fragment@0 {{\n    target-path = "{dt_path}";\n'
         else:
@@ -928,6 +1076,7 @@ class WebConfigServer:
         on_clear_cache: Callable[[], int] | None = None,
         on_upload_cover: Callable[[bytes], str] | None = None,
         get_preview_png: Callable[[], bytes] | None = None,
+        get_diagnostics: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.port = port
         self.env_path = env_path
@@ -939,6 +1088,7 @@ class WebConfigServer:
         self.on_clear_cache = on_clear_cache or (lambda: 0)
         self.on_upload_cover = on_upload_cover
         self.get_preview_png = get_preview_png
+        self.get_diagnostics = get_diagnostics or (lambda: collect_system_diagnostics(env_path.parent, env_path))
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -994,6 +1144,10 @@ class WebConfigServer:
 
                 if self.path == "/api/status":
                     self._send_json(parent.get_status())
+                    return
+
+                if self.path == "/api/diagnostics":
+                    self._send_json(parent.get_diagnostics())
                     return
 
                 if self.path.startswith("/api/preview.png"):
