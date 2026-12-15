@@ -684,8 +684,8 @@ class OledDaemon:
                     outline="white",
                     fill="black",
                 )
-                draw_centered_text(draw, label, y0 + 6, self.font_10, WIDTH // 2 + ox)
-                draw_centered_text(draw, value_text, y0 + 18, self.font_22, WIDTH // 2 + ox)
+                draw_centered_text(draw, label, y0 + 5, self.font_11_bold, WIDTH // 2 + ox)
+                draw_centered_text(draw, value_text, y0 + 17, self.font_22, WIDTH // 2 + ox)
                 bar_x0 = 14 + ox
                 bar_x1 = WIDTH - 15
                 bar_y0 = y0 + 44
