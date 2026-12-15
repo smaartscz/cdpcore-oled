@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""Lightweight WebGUI settings & IR learning server for cdpcore-oled."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+
+from ir_control import (
+    DEFAULT_KEYMAP,
+    list_input_devices,
+    load_ir_keymap,
+    save_ir_keymap,
+)
+
+ENV_KEYS = (
+    "OLED_I2C_PORT",
+    "OLED_I2C_ADDRESS",
+    "OLED_CONTRAST",
+    "OLED_WEB_PORT",
+    "CDPCORE_API_URL",
+    "CDPCORE_COVER_URL",
+    "CD_DEVICE",
+    "DISCOGS_TOKEN",
+    "IR_ENABLED",
+    "IR_DEVICE",
+)
+
+IR_ACTIONS = (
+    ("play_pause", "Play / Pause"),
+    ("play", "Play"),
+    ("pause", "Pause"),
+    ("stop", "Stop"),
+    ("next", "Další skladba"),
+    ("prev", "Předchozí skladba"),
+    ("seek_fwd", "Přetočit vpřed"),
+    ("seek_back", "Přetočit vzad"),
+    ("eject", "Vysunout CD (Eject)"),
+    ("volume_up", "Hlasitost +"),
+    ("volume_down", "Hlasitost −"),
+    ("mute", "Ztlumit (Mute)"),
+    ("power", "Vypnout / Restart"),
+)
+
+HTML_PAGE = r"""<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>CDPcore OLED – Nastavení</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg-light: #f4f6f9;
+      --bg-dark: #111418;
+      --card-light: #ffffff;
+      --card-dark: #1b2028;
+      --text-light: #1a1f25;
+      --text-dark: #e6ebf1;
+      --muted-light: #59636e;
+      --muted-dark: #939ead;
+      --border-light: #d0d7de;
+      --border-dark: #303845;
+      --brand-light: #0969da;
+      --brand-dark: #4493f8;
+      --brand-text-light: #ffffff;
+      --brand-text-dark: #0d1117;
+      --ok-bg-light: #dafbe1;
+      --ok-bg-dark: #132e1e;
+      --err-bg-light: #ffebe9;
+      --err-bg-dark: #3b181b;
+
+      --bg: var(--bg-light);
+      --card: var(--card-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --brand: var(--brand-light);
+      --brand-text: var(--brand-text-light);
+      --ok-bg: var(--ok-bg-light);
+      --err-bg: var(--err-bg-light);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --card: var(--card-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --brand: var(--brand-dark);
+        --brand-text: var(--brand-text-dark);
+        --ok-bg: var(--ok-bg-dark);
+        --err-bg: var(--err-bg-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --card: light-dark(var(--card-light), var(--card-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --brand: light-dark(var(--brand-light), var(--brand-dark));
+        --brand-text: light-dark(var(--brand-text-light), var(--brand-text-dark));
+        --ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
+        --err-bg: light-dark(var(--err-bg-light), var(--err-bg-dark));
+        accent-color: var(--brand);
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 1.5rem 1rem 3rem;
+      font-family: system-ui, -apple-system, sans-serif;
+      line-height: 1.5;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    main {
+      max-width: 720px;
+      margin-inline: auto;
+    }
+
+    h1 {
+      font-size: 1.6rem;
+      margin: 0 0 0.25rem;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      margin: 0 0 1.5rem;
+      font-size: 0.95rem;
+    }
+
+    .status-banner {
+      padding: 0.75rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin-block-end: 1.25rem;
+      font-weight: 500;
+    }
+    .status-banner[hidden] { display: none; }
+    .status-banner.ok { background: var(--ok-bg); }
+    .status-banner.err { background: var(--err-bg); }
+
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    fieldset {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--card);
+      padding: 1.1rem 1.25rem;
+      margin: 0;
+    }
+
+    legend {
+      font-weight: 700;
+      padding-inline: 0.4rem;
+      font-size: 1.05rem;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      margin-block-end: 1rem;
+    }
+    .field:last-child { margin-block-end: 0; }
+
+    .field-inline {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      margin-block-end: 1rem;
+    }
+
+    label { font-weight: 500; }
+
+    .hint {
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    input[type="text"],
+    input[type="url"],
+    input[type="password"],
+    select {
+      font: inherit;
+      font-size: max(1rem, 1em);
+      padding: 0.55rem 0.75rem;
+      min-height: 44px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--text);
+      width: 100%;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      min-height: 44px;
+    }
+
+    input[type="checkbox"] {
+      width: 1.25rem;
+      height: 1.25rem;
+    }
+
+    :is(input, select, button):focus-visible {
+      outline: 3px solid var(--brand);
+      outline-offset: 2px;
+    }
+
+    .row-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 1rem;
+    }
+
+    .actions {
+      display: flex;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font: inherit;
+      font-weight: 600;
+      min-height: 44px;
+      padding: 0.6rem 1.2rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    button[type="submit"] {
+      background: var(--brand);
+      color: var(--brand-text);
+      border-color: transparent;
+    }
+
+    .ir-live {
+      padding: 0.85rem 1rem;
+      border-radius: 8px;
+      border: 1px dashed var(--border);
+      background: var(--bg);
+      margin-block-end: 1rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .ir-code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.95rem;
+    }
+
+    .keymap-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+      margin-block-end: 1rem;
+    }
+
+    .keymap-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr auto;
+      gap: 0.5rem;
+      align-items: center;
+    }
+
+    @media (max-width: 560px) {
+      .keymap-row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>CDPcore OLED – Nastavení</h1>
+    <p class="subtitle">Konfigurace displeje, API, obalů alb a IR dálkového ovládání pro Orange Pi.</p>
+
+    <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+    <form id="config-form" aria-labelledby="config-heading">
+      <h2 id="config-heading" hidden>Systémové nastavení</h2>
+
+      <fieldset>
+        <legend>Displej (SH1106 I2C)</legend>
+        <div class="row-2">
+          <div class="field">
+            <label for="OLED_I2C_PORT">I2C sběrnice</label>
+            <input type="text" id="OLED_I2C_PORT" name="OLED_I2C_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            <span class="hint">Orange Pi / Armbian dle <code>i2cdetect</code> (např. 0 nebo 1).</span>
+          </div>
+          <div class="field">
+            <label for="OLED_I2C_ADDRESS">I2C adresa</label>
+            <input type="text" id="OLED_I2C_ADDRESS" name="OLED_I2C_ADDRESS" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            <span class="hint">Výchozí <code>0x3C</code> nebo <code>0x3D</code>.</span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="OLED_CONTRAST">Jas displeje: <strong id="contrast-val">70</strong> / 255</label>
+          <input type="range" id="OLED_CONTRAST" name="OLED_CONTRAST" min="1" max="255" value="70">
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>CDPcore API, mechanika a obaly alb</legend>
+        <div class="field">
+          <label for="CDPCORE_API_URL">CDPcore Status URL</label>
+          <input type="url" id="CDPCORE_API_URL" name="CDPCORE_API_URL" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="CD_DEVICE">CD mechanika</label>
+            <input type="text" id="CD_DEVICE" name="CD_DEVICE" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          </div>
+          <div class="field">
+            <label for="OLED_WEB_PORT">Port WebGUI</label>
+            <input type="text" id="OLED_WEB_PORT" name="OLED_WEB_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          </div>
+        </div>
+        <div class="field">
+          <label for="DISCOGS_TOKEN">Discogs Token (volitelné)</label>
+          <input type="password" id="DISCOGS_TOKEN" name="DISCOGS_TOKEN" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          <span class="hint">Slouží jako záložní zdroj obalů alb (např. <em>Völkerball</em>).</span>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>IR přijímač (Orange Pi)</legend>
+        <div class="field-inline">
+          <input type="checkbox" id="IR_ENABLED" name="IR_ENABLED" value="1">
+          <label for="IR_ENABLED">Povolit IR ovládání</label>
+        </div>
+        <div class="field">
+          <label for="IR_DEVICE">Vstupní zařízení (evdev)</label>
+          <select id="IR_DEVICE" name="IR_DEVICE">
+            <option value="">Automatická detekce (sunxi-ir / gpio_ir)</option>
+          </select>
+          <span class="hint">Seznam dostupných <code>/dev/input/event*</code> zařízení na Orange Pi.</span>
+        </div>
+      </fieldset>
+
+      <div class="actions">
+        <button type="submit" id="save-config-btn">Uložit nastavení</button>
+      </div>
+    </form>
+
+    <form id="keymap-form" style="margin-block-start: 1.5rem;" aria-labelledby="ir-heading">
+      <fieldset>
+        <legend id="ir-heading">Mapování tlačítek IR ovladače</legend>
+        <div class="ir-live">
+          <div>
+            <div class="hint">Poslední zachycený signál (stiskni tlačítko na ovladači):</div>
+            <div id="ir-last" class="ir-code">Čekám na signál…</div>
+          </div>
+          <button type="button" id="add-last-ir-btn" disabled>Přidat tento kód do mapy</button>
+        </div>
+
+        <div id="keymap-list" class="keymap-list"></div>
+
+        <div class="actions">
+          <button type="button" id="add-row-btn">+ Přidat řádek ručně</button>
+          <button type="submit" id="save-keymap-btn">Uložit mapování IR</button>
+        </div>
+      </fieldset>
+    </form>
+  </main>
+
+  <script>
+    const banner = document.getElementById('status-banner');
+    const configForm = document.getElementById('config-form');
+    const contrastInput = document.getElementById('OLED_CONTRAST');
+    const contrastVal = document.getElementById('contrast-val');
+    const irSelect = document.getElementById('IR_DEVICE');
+    const irLastEl = document.getElementById('ir-last');
+    const addLastIrBtn = document.getElementById('add-last-ir-btn');
+    const keymapList = document.getElementById('keymap-list');
+    const keymapForm = document.getElementById('keymap-form');
+
+    let irActions = [];
+    let lastCapturedCode = '';
+    let lastEventTs = 0;
+
+    function showBanner(msg, isError = false) {
+      banner.textContent = msg;
+      banner.className = 'status-banner ' + (isError ? 'err' : 'ok');
+      banner.hidden = false;
+    }
+
+    contrastInput.addEventListener('input', () => {
+      contrastVal.textContent = contrastInput.value;
+    });
+
+    function createKeymapRow(code = '', action = 'play_pause') {
+      const row = document.createElement('div');
+      row.className = 'keymap-row';
+
+      const codeInput = document.createElement('input');
+      codeInput.type = 'text';
+      codeInput.placeholder = 'KEY_PLAYPAUSE nebo 0x1a2b';
+      codeInput.value = code;
+      codeInput.autocorrect = 'off';
+      codeInput.autocapitalize = 'none';
+      codeInput.spellcheck = false;
+
+      const actionSelect = document.createElement('select');
+      for (const [val, label] of irActions) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = label;
+        if (val === action) opt.selected = true;
+        actionSelect.appendChild(opt);
+      }
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = 'Smazat';
+      delBtn.addEventListener('click', () => row.remove());
+
+      row.append(codeInput, actionSelect, delBtn);
+      return row;
+    }
+
+    async function loadInitial() {
+      try {
+        const res = await fetch('/api/config');
+        const data = await res.json();
+        irActions = data.ir_actions || [];
+
+        const cfg = data.config || {};
+        for (const [k, v] of Object.entries(cfg)) {
+          const el = document.getElementById(k);
+          if (!el) continue;
+          if (el.type === 'checkbox') {
+            el.checked = v === '1' || v === 'true' || v === 'yes';
+          } else {
+            el.value = v;
+          }
+        }
+        contrastVal.textContent = contrastInput.value;
+
+        for (const [path, name] of (data.input_devices || [])) {
+          const opt = document.createElement('option');
+          opt.value = path;
+          opt.textContent = `${path} (${name})`;
+          if (cfg.IR_DEVICE === path) opt.selected = true;
+          irSelect.appendChild(opt);
+        }
+
+        keymapList.replaceChildren();
+        for (const [code, action] of Object.entries(data.ir_keymap || {})) {
+          keymapList.appendChild(createKeymapRow(code, action));
+        }
+      } catch (err) {
+        showBanner('Nepodařilo se načíst konfiguraci: ' + err.message, true);
+      }
+    }
+
+    configForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('save-config-btn');
+      btn.disabled = true;
+      try {
+        const payload = {
+          OLED_I2C_PORT: document.getElementById('OLED_I2C_PORT').value.trim(),
+          OLED_I2C_ADDRESS: document.getElementById('OLED_I2C_ADDRESS').value.trim(),
+          OLED_CONTRAST: document.getElementById('OLED_CONTRAST').value,
+          OLED_WEB_PORT: document.getElementById('OLED_WEB_PORT').value.trim(),
+          CDPCORE_API_URL: document.getElementById('CDPCORE_API_URL').value.trim(),
+          CD_DEVICE: document.getElementById('CD_DEVICE').value.trim(),
+          DISCOGS_TOKEN: document.getElementById('DISCOGS_TOKEN').value.trim(),
+          IR_ENABLED: document.getElementById('IR_ENABLED').checked ? '1' : '0',
+          IR_DEVICE: irSelect.value,
+        };
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba ukládání');
+        showBanner(out.message || 'Nastavení uloženo.');
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('add-row-btn').addEventListener('click', () => {
+      keymapList.appendChild(createKeymapRow('', 'play_pause'));
+    });
+
+    addLastIrBtn.addEventListener('click', () => {
+      if (!lastCapturedCode) return;
+      keymapList.prepend(createKeymapRow(lastCapturedCode, 'play_pause'));
+    });
+
+    keymapForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('save-keymap-btn');
+      btn.disabled = true;
+      try {
+        const map = {};
+        for (const row of keymapList.querySelectorAll('.keymap-row')) {
+          const code = row.querySelector('input').value.trim();
+          const action = row.querySelector('select').value;
+          if (code && action) map[code] = action;
+        }
+        const res = await fetch('/api/ir/keymap', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(map),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba ukládání');
+        showBanner(out.message || 'IR mapování uloženo.');
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    setInterval(async () => {
+      try {
+        const res = await fetch('/api/ir/last');
+        const ev = await res.json();
+        if (ev && ev.timestamp && ev.timestamp !== lastEventTs) {
+          lastEventTs = ev.timestamp;
+          const code = ev.key_name || ev.scancode || '';
+          if (code) {
+            lastCapturedCode = code;
+            irLastEl.textContent = `${code}${ev.scancode && ev.key_name ? ' (' + ev.scancode + ')' : ''} — ${ev.device || ''}`;
+            addLastIrBtn.disabled = false;
+          }
+        }
+      } catch (_) {}
+    }, 600);
+
+    loadInitial();
+  </script>
+</body>
+</html>
+"""
+
+
+def read_env_dict(env_path: Path) -> dict[str, str]:
+    """Read .env file combined with current process defaults."""
+    values: dict[str, str] = {
+        "OLED_I2C_PORT": os.environ.get("OLED_I2C_PORT", "1"),
+        "OLED_I2C_ADDRESS": os.environ.get("OLED_I2C_ADDRESS", "0x3C"),
+        "OLED_CONTRAST": os.environ.get("OLED_CONTRAST", "70"),
+        "OLED_WEB_PORT": os.environ.get("OLED_WEB_PORT", "8090"),
+        "CDPCORE_API_URL": os.environ.get("CDPCORE_API_URL", "http://127.0.0.1:8000/status"),
+        "CD_DEVICE": os.environ.get("CD_DEVICE", "/dev/sr0"),
+        "DISCOGS_TOKEN": os.environ.get("DISCOGS_TOKEN", ""),
+        "IR_ENABLED": os.environ.get("IR_ENABLED", "1"),
+        "IR_DEVICE": os.environ.get("IR_DEVICE", ""),
+    }
+    if env_path.is_file():
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key in ENV_KEYS:
+                values[key] = val
+    return values
+
+
+def write_env_dict(env_path: Path, values: dict[str, str]) -> None:
+    """Persist configuration values to .env."""
+    lines = [f"{k}={values[k]}" for k in ENV_KEYS if k in values]
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+class WebConfigServer:
+    """Runs the settings WebGUI in a background daemon thread."""
+
+    def __init__(
+        self,
+        port: int,
+        env_path: Path,
+        keymap_path: Path,
+        get_last_ir: Callable[[], dict[str, Any]],
+        on_config_saved: Callable[[dict[str, str]], None],
+        on_keymap_saved: Callable[[dict[str, str]], None],
+    ) -> None:
+        self.port = port
+        self.env_path = env_path
+        self.keymap_path = keymap_path
+        self.get_last_ir = get_last_ir
+        self.on_config_saved = on_config_saved
+        self.on_keymap_saved = on_keymap_saved
+        self._server: ThreadingHTTPServer | None = None
+
+    def start(self) -> None:
+        if self.port <= 0:
+            return
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return
+
+            def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _read_json(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(max(0, length))
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Expected JSON object")
+                return data
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/":
+                    body = HTML_PAGE.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/api/config":
+                    cfg = read_env_dict(parent.env_path)
+                    keymap = load_ir_keymap(parent.keymap_path)
+                    self._send_json({
+                        "config": cfg,
+                        "input_devices": list_input_devices(),
+                        "ir_keymap": keymap,
+                        "ir_actions": list(IR_ACTIONS),
+                    })
+                    return
+
+                if self.path == "/api/ir/last":
+                    self._send_json(parent.get_last_ir())
+                    return
+
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+            def do_POST(self) -> None:  # noqa: N802
+                try:
+                    data = self._read_json()
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+
+                if self.path == "/api/config":
+                    cfg = read_env_dict(parent.env_path)
+                    for key in ENV_KEYS:
+                        if key in data and data[key] is not None:
+                            cfg[key] = str(data[key]).strip()
+                    write_env_dict(parent.env_path, cfg)
+                    parent.on_config_saved(cfg)
+                    self._send_json({
+                        "ok": True,
+                        "message": "Nastavení uloženo do .env. Změna jasu a tokenů platí ihned; pro I2C/port restartuj službu.",
+                    })
+                    return
+
+                if self.path == "/api/ir/keymap":
+                    clean = {
+                        str(k).strip(): str(v).strip()
+                        for k, v in data.items()
+                        if str(k).strip() and str(v).strip()
+                    }
+                    save_ir_keymap(parent.keymap_path, clean)
+                    parent.on_keymap_saved(clean or dict(DEFAULT_KEYMAP))
+                    self._send_json({
+                        "ok": True,
+                        "message": f"IR mapování uloženo ({len(clean)} tlačítek).",
+                    })
+                    return
+
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+        self._server = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()

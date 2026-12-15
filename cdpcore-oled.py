@@ -9,6 +9,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,9 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 from luma.core.interface.serial import i2c
 from luma.core.render import canvas
 from luma.oled.device import sh1106
+
+from ir_control import IrController, load_ir_keymap
+from web_ui import WebConfigServer
 
 try:
     import fcntl
@@ -57,6 +61,7 @@ COVER_BOX_SIZE = 38
 COVER_IMG_SIZE = 36
 COVER_TIMEOUT_SEC = 4.0
 VOLUME_OVERLAY_SEC = 3.0
+SKIP_ANIM_SEC = 0.6
 
 # Scrolling text constants
 SCROLL_PAUSE_SEC = 1.5
@@ -243,6 +248,18 @@ def draw_large_muted_speaker(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> Non
     draw.line((x0 + 16, y0 + 15, x0 + 24, y0 + 5), fill="white", width=2)
 
 
+def draw_skip_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, direction: int) -> None:
+    """Draw a crisp 28x16 skip-next (direction=1) or skip-prev (direction=-1) icon."""
+    if direction >= 0:
+        draw.polygon([(cx - 13, cy - 7), (cx - 13, cy + 7), (cx - 3, cy)], fill="white")
+        draw.polygon([(cx - 2, cy - 7), (cx - 2, cy + 7), (cx + 8, cy)], fill="white")
+        draw.rectangle((cx + 10, cy - 7, cx + 13, cy + 7), fill="white")
+    else:
+        draw.rectangle((cx - 13, cy - 7, cx - 10, cy + 7), fill="white")
+        draw.polygon([(cx - 8, cy), (cx + 2, cy - 7), (cx + 2, cy + 7)], fill="white")
+        draw.polygon([(cx + 3, cy), (cx + 13, cy - 7), (cx + 13, cy + 7)], fill="white")
+
+
 def draw_scrolling_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -334,8 +351,10 @@ def fetch_cover_from_url(url: str) -> Image.Image | None:
 
 
 def _norm_text(value: str) -> str:
-    """Normalize text for case-insensitive album/artist matching."""
-    cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in value.casefold())
+    """Normalize text (strip diacritics/punctuation) for album/artist matching."""
+    decomposed = unicodedata.normalize("NFKD", value)
+    no_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in no_marks.casefold())
     return " ".join(cleaned.split())
 
 
@@ -388,12 +407,60 @@ def search_online_cover(artist: str, album: str) -> Image.Image | None:
     return None
 
 
-def resolve_cover_art(cover_url: str, artist: str, album: str) -> Image.Image | None:
-    """Try backend /cover first, then fall back to online search if missing/unusable."""
+def search_discogs_cover(artist: str, album: str, token: str) -> Image.Image | None:
+    """Search Discogs API (requires DISCOGS_TOKEN) for a usable 1-bit album cover."""
+    norm_album = _norm_text(album)
+    if not token or not norm_album:
+        return None
+    params: dict[str, Any] = {"type": "release", "per_page": 10}
+    if artist and artist.strip():
+        params["artist"] = artist.strip()
+        params["release_title"] = album.strip()
+    else:
+        params["q"] = album.strip()
+    try:
+        resp = requests.get(
+            "https://api.discogs.com/database/search",
+            params=params,
+            timeout=COVER_TIMEOUT_SEC,
+            headers={
+                "User-Agent": "cdpcore-oled/1.0",
+                "Authorization": f"Discogs token={token}",
+            },
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        for item in results:
+            title = _norm_text(str(item.get("title") or ""))
+            if norm_album not in title:
+                continue
+            img_url = item.get("cover_image") or item.get("thumb") or ""
+            if not img_url or "spacer.gif" in img_url:
+                continue
+            bmp = fetch_cover_from_url(img_url)
+            if bmp is not None:
+                return bmp
+    except Exception:
+        return None
+    return None
+
+
+def resolve_cover_art(
+    cover_url: str,
+    artist: str,
+    album: str,
+    discogs_token: str = "",
+) -> Image.Image | None:
+    """Try backend /cover, then iTunes, then Discogs (if DISCOGS_TOKEN is set)."""
     bmp = fetch_cover_from_url(cover_url)
     if bmp is not None:
         return bmp
-    return search_online_cover(artist, album)
+    bmp = search_online_cover(artist, album)
+    if bmp is not None:
+        return bmp
+    if discogs_token:
+        return search_discogs_cover(artist, album, discogs_token)
+    return None
 
 
 def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> None:
@@ -469,7 +536,10 @@ class OledDaemon:
     """Manages state polling, burn-in protection, and OLED rendering."""
 
     def __init__(self) -> None:
-        load_env_file(Path(__file__).resolve().parent / ".env")
+        self.app_dir = Path(__file__).resolve().parent
+        self.env_path = self.app_dir / ".env"
+        self.keymap_path = self.app_dir / "ir_keymap.json"
+        load_env_file(self.env_path)
 
         i2c_port = int(os.environ.get("OLED_I2C_PORT", "1"))
         i2c_addr = parse_i2c_address(os.environ.get("OLED_I2C_ADDRESS", "0x3C"))
@@ -482,9 +552,14 @@ class OledDaemon:
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
+        self.api_base_url = urlunparse(parsed._replace(path="", query="", fragment=""))
         self.cover_url = os.environ.get("CDPCORE_COVER_URL") or urlunparse(
             parsed._replace(path="/cover", query="", fragment="")
         )
+        self.discogs_token = os.environ.get("DISCOGS_TOKEN", "").strip()
+        self.web_port = int(os.environ.get("OLED_WEB_PORT", "8090"))
+        self.ir_enabled = os.environ.get("IR_ENABLED", "1").lower() in ("1", "true", "yes")
+        self.ir_device = os.environ.get("IR_DEVICE", "").strip()
 
         serial = i2c(port=i2c_port, address=i2c_addr)
         self.device = sh1106(serial, width=WIDTH, height=HEIGHT)
@@ -527,6 +602,78 @@ class OledDaemon:
         self.last_volume: int | None = None
         self.last_muted: bool | None = None
         self.volume_overlay_until = 0.0
+        self.skip_anim_start = 0.0
+        self.skip_anim_until = 0.0
+        self.skip_anim_dir = 1
+
+        self.ir_controller = IrController(
+            on_action=self.handle_ir_action,
+            device_path=self.ir_device,
+            keymap=load_ir_keymap(self.keymap_path),
+        )
+        if self.ir_enabled:
+            self.ir_controller.start()
+
+        self.web_server = WebConfigServer(
+            port=self.web_port,
+            env_path=self.env_path,
+            keymap_path=self.keymap_path,
+            get_last_ir=self.ir_controller.get_last_event,
+            on_config_saved=self.apply_runtime_config,
+            on_keymap_saved=self.ir_controller.set_keymap,
+        )
+        self.web_server.start()
+
+    def apply_runtime_config(self, cfg: dict[str, str]) -> None:
+        """Apply live-updatable settings saved from WebGUI."""
+        if "OLED_CONTRAST" in cfg:
+            try:
+                self.contrast_normal = max(1, min(255, int(cfg["OLED_CONTRAST"])))
+                if not self.is_dimmed and not self.is_asleep:
+                    self.device.contrast(self.contrast_normal)
+            except ValueError:
+                pass
+        if "DISCOGS_TOKEN" in cfg:
+            self.discogs_token = cfg["DISCOGS_TOKEN"].strip()
+        if "CD_DEVICE" in cfg and cfg["CD_DEVICE"].strip():
+            self.cd_device = cfg["CD_DEVICE"].strip()
+        if "CDPCORE_API_URL" in cfg and cfg["CDPCORE_API_URL"].strip():
+            self.api_url = cfg["CDPCORE_API_URL"].strip()
+            parsed = urlparse(self.api_url)
+            self.api_host_port = parsed.netloc or self.api_host_port
+            self.api_base_url = urlunparse(parsed._replace(path="", query="", fragment=""))
+            self.cover_url = urlunparse(parsed._replace(path="/cover", query="", fragment=""))
+
+    def handle_ir_action(self, action: str) -> None:
+        """Translate mapped IR remote action into CDPcore API request."""
+        if action == "power":
+            self.shutdown_requested = True
+            return
+        if action in ("next", "prev"):
+            now = time.monotonic()
+            self.skip_anim_dir = 1 if action == "next" else -1
+            self.skip_anim_start = now
+            self.skip_anim_until = now + SKIP_ANIM_SEC
+
+        endpoint = action
+        payload: dict[str, Any] | None = None
+        if action == "play_pause":
+            raw_state = str(self.status_data.get("state") or "").lower()
+            endpoint = "pause" if raw_state == "playing" else "play"
+        elif action in ("volume_up", "volume_down"):
+            cur = self.last_volume if self.last_volume is not None else 50
+            delta = 5 if action == "volume_up" else -5
+            endpoint = "volume"
+            payload = {"volume": max(0, min(100, cur + delta))}
+
+        try:
+            requests.post(
+                f"{self.api_base_url}/{endpoint}",
+                json=payload,
+                timeout=API_TIMEOUT_SEC,
+            )
+        except requests.RequestException:
+            pass
 
     def ensure_cover_for_album(
         self,
@@ -543,7 +690,7 @@ class OledDaemon:
             self.cover_fetching_key = key
 
         def worker() -> None:
-            bmp = resolve_cover_art(self.cover_url, artist, album)
+            bmp = resolve_cover_art(self.cover_url, artist, album, self.discogs_token)
             with self.cover_lock:
                 if self.cover_fetching_key == key:
                     self.cover_key = key
@@ -732,6 +879,23 @@ class OledDaemon:
                             draw.rectangle((bar_x0, bar_y0, fill_x, bar_y1), fill="white")
             return
 
+        if now < self.skip_anim_until and mode not in ("connecting", "error", "powering_off"):
+            p = max(0.0, min(1.0, (now - self.skip_anim_start) / SKIP_ANIM_SEC))
+            # Ease-out glide across the center
+            eased = 1.0 - (1.0 - p) * (1.0 - p)
+            slide_px = int(round((-18 + 36 * eased) * self.skip_anim_dir))
+            skip_label = "DALŠÍ SKLADBA" if self.skip_anim_dir >= 0 else "PŘEDCHOZÍ"
+            with canvas(self.device) as draw:
+                draw.rounded_rectangle(
+                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                    radius=4,
+                    outline="white",
+                    fill="black",
+                )
+                draw_skip_icon(draw, WIDTH // 2 + ox + slide_px, y0 + 22, self.skip_anim_dir)
+                draw_centered_text(draw, skip_label, y0 + 39, self.font_10, WIDTH // 2 + ox)
+            return
+
         if mode == "connecting":
             with canvas(self.device) as draw:
                 draw_centered_text(draw, "Připojování...", y0 + 16, self.font_15, WIDTH // 2 + ox)
@@ -793,6 +957,24 @@ class OledDaemon:
         position = float(self.status_data.get("position") or self.status_data.get("elapsed") or 0)
         duration = float(self.status_data.get("duration") or 0)
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
+        track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
+
+        if mode == "paused":
+            cx = WIDTH // 2 + ox
+            pulse = int(round(2.0 * math.sin(now * 3.5)))
+            bob = int(round(1.0 * math.cos(now * 3.5)))
+            with canvas(self.device) as draw:
+                draw.rounded_rectangle(
+                    (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                    radius=4,
+                    outline="white",
+                    fill="black",
+                )
+                # Animated pulsing pause icon
+                draw.rectangle((cx - 10 - pulse, y0 + 10 + bob, cx - 4 - pulse, y0 + 28 + bob), fill="white")
+                draw.rectangle((cx + 4 + pulse, y0 + 10 + bob, cx + 10 + pulse, y0 + 28 + bob), fill="white")
+                draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
+            return
 
         cover_key = (artist, album, total)
         cover_bmp = self.ensure_cover_for_album(cover_key, artist, album)
@@ -803,7 +985,6 @@ class OledDaemon:
             self.scroll_start = now
         scroll_elapsed = now - self.scroll_start
 
-        track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
         rx = ox + COVER_BOX_SIZE + 4
         max_w = max(16, WIDTH - rx - 1)
         cover_y = y0 + 2
@@ -916,6 +1097,8 @@ class OledDaemon:
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
+        self.ir_controller.stop()
+        self.web_server.stop()
         play_shutdown_animation(self.device, self.font_15)
         return 0
 
