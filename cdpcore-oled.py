@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -89,6 +90,7 @@ INACTIVE_STATES = frozenset({
     "connecting",
     "api_timeout",
     "error",
+    "drive_disconnected",
     "truly_empty",
     "non_audio",
     "tray_open",
@@ -165,10 +167,13 @@ def format_mmss(seconds: float | int | None) -> str:
 def check_physical_disc(cd_device: str) -> str:
     """Query Linux CD-ROM ioctl for tray/disc status.
 
-    Returns one of: 'tray_open', 'not_ready', 'audio', 'non_audio', 'empty', 'unknown'.
+    Returns one of: 'tray_open', 'not_ready', 'audio', 'non_audio', 'empty',
+    'disconnected', 'unknown'.
     """
-    if fcntl is None or not os.path.exists(cd_device):
+    if fcntl is None:
         return "unknown"
+    if not os.path.exists(cd_device):
+        return "disconnected"
 
     fd = None
     try:
@@ -184,7 +189,9 @@ def check_physical_disc(cd_device: str) -> str:
                 return "audio"
             return "non_audio"
         return "empty"
-    except OSError:
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENODEV, errno.ENXIO):
+            return "disconnected"
         return "unknown"
     finally:
         if fd is not None:
@@ -1004,6 +1011,8 @@ class OledDaemon:
         raw_state = str(self.status_data.get("state") or "idle").lower()
 
         if raw_state in EMPTY_API_STATES:
+            if self.physical_disc == "disconnected":
+                return "drive_disconnected"
             if self.physical_disc == "non_audio":
                 return "non_audio"
             if self.physical_disc == "not_ready":
@@ -1282,6 +1291,19 @@ class OledDaemon:
                 draw_centered_text(draw, line1, y0 + 26, self.font_10, cx)
             if line2:
                 draw_centered_text(draw, line2, y0 + 39, self.font_10, cx)
+            return
+
+        if mode == "drive_disconnected":
+            cx = WIDTH // 2 + ox
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_warning_icon(draw, cx, y0 + 13)
+            draw_centered_text(draw, "ODPOJENO", y0 + 25, self.font_11_bold, cx)
+            draw_centered_text(draw, "Mechanika nenalezena", y0 + 39, self.font_10, cx)
             return
 
         if mode == "non_audio":
