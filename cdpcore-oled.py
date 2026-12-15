@@ -657,6 +657,10 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_PLAYBACK_DIM_SEC", str(int(PLAYBACK_DIM_TIMEOUT_SEC)))),
         )
+        self.idle_sleep_sec = max(
+            0.0,
+            float(os.environ.get("OLED_IDLE_SLEEP_SEC", str(int(SLEEP_TIMEOUT_SEC)))),
+        )
         self.disc_welcome_sec = max(
             0.0,
             float(os.environ.get("OLED_DISC_WELCOME_SEC", str(DISC_WELCOME_SEC))),
@@ -802,6 +806,13 @@ class OledDaemon:
             else:
                 self._wake_display()
             return
+        if not self.manual_display_off:
+            self.idle_since = time.monotonic()
+            if self.is_asleep:
+                self._wake_display()
+            elif self.is_dimmed:
+                self._target_contrast = self.contrast_normal
+                self.is_dimmed = False
         if action == "toggle_time":
             self.time_display_mode = "remaining" if self.time_display_mode == "elapsed" else "elapsed"
             return
@@ -848,6 +859,13 @@ class OledDaemon:
         if "OLED_PLAYBACK_DIM_SEC" in cfg:
             try:
                 self.playback_dim_sec = max(0.0, float(cfg["OLED_PLAYBACK_DIM_SEC"]))
+            except ValueError:
+                pass
+        if "OLED_IDLE_SLEEP_SEC" in cfg:
+            try:
+                self.idle_sleep_sec = max(0.0, float(cfg["OLED_IDLE_SLEEP_SEC"]))
+                if self.idle_sleep_sec == 0.0 and self.is_asleep and not self.manual_display_off:
+                    self._wake_display()
             except ValueError:
                 pass
         if "OLED_DISC_WELCOME_SEC" in cfg:
@@ -1222,7 +1240,7 @@ class OledDaemon:
             return
 
         idle_elapsed = now - self.idle_since
-        if idle_elapsed >= SLEEP_TIMEOUT_SEC:
+        if self.idle_sleep_sec > 0 and idle_elapsed >= self.idle_sleep_sec:
             if not self.is_asleep:
                 self._last_pages = [None] * 8
                 self.device.clear()
