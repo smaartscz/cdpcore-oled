@@ -299,6 +299,8 @@ class TestIrControlAndWebUi(unittest.TestCase):
                 on_keymap_saved=lambda _km: None,
                 get_status=lambda: {"api_ok": True, "state": "playing", "cache_count": 2},
                 on_clear_cache=lambda: 2,
+                on_upload_cover=lambda raw: f"uploaded_{len(raw)}.png",
+                on_delete_current_cover=lambda: True,
                 get_preview_png=lambda: b"\x89PNG\r\n\x1a\nTEST",
             )
             # Bind ephemeral port by passing port=0 directly to ThreadingHTTPServer
@@ -375,6 +377,49 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     self.assertTrue(restored["ok"])
                 self.assertEqual(web_ui.read_env_dict(env_path)["OLED_CONTRAST"], "95")
                 self.assertEqual(ir_control.load_ir_keymap(km_path), {"KEY_PLAYPAUSE": "play_pause"})
+
+                bad_cover_url = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/cache/upload",
+                    data=json.dumps({"image_url": "file:///etc/passwd"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    urllib.request.urlopen(bad_cover_url, timeout=2)
+                self.assertEqual(ctx3.exception.code, 400)
+
+                real_urlopen = urllib.request.urlopen
+
+                def fake_urlopen(req_or_url, *args, **kwargs):
+                    target = getattr(req_or_url, "full_url", req_or_url)
+                    if str(target).startswith("https://example.com/"):
+                        fake_resp = MagicMock()
+                        fake_resp.__enter__.return_value = fake_resp
+                        fake_resp.read.return_value = b"FAKE_IMG"
+                        return fake_resp
+                    return real_urlopen(req_or_url, *args, **kwargs)
+
+                with patch.object(web_ui.urllib.request, "urlopen", side_effect=fake_urlopen):
+                    good_cover_url = urllib.request.Request(
+                        "http://127.0.0.1:18099/api/cache/upload",
+                        data=json.dumps({"image_url": "https://example.com/cover.png"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(good_cover_url, timeout=2) as resp:
+                        up_out = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(up_out["ok"])
+                        self.assertIn("uploaded_8.png", up_out["message"])
+
+                del_req = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/cache/delete_current",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(del_req, timeout=2) as resp:
+                    del_out = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(del_out["ok"])
             finally:
                 srv.stop()
 

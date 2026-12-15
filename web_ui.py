@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
@@ -550,10 +551,18 @@ HTML_PAGE = r"""<!doctype html>
         <details class="cover-upload">
           <summary>Nahrát vlastní obal pro aktuální CD</summary>
           <div class="field" style="margin-block-start: 0.75rem;">
-            <label for="cover-file">Obrázek obalu (převede se na 36×36 1-bit)</label>
+            <label for="cover-file">Obrázek obalu ze souboru (převede se na 36×36 1-bit)</label>
             <div class="actions">
               <input type="file" id="cover-file" accept="image/*" style="max-width: 320px;">
               <button type="button" id="upload-cover-btn">Nahrát obal</button>
+            </div>
+          </div>
+          <div class="field" style="margin-block-start: 0.65rem;">
+            <label for="cover-url">Nebo z URL adresy obrázku</label>
+            <div class="actions">
+              <input type="url" id="cover-url" placeholder="https://example.com/cover.jpg" autocorrect="off" autocapitalize="none" spellcheck="false" style="max-width: 320px;">
+              <button type="button" id="upload-cover-url-btn">Stáhnout z URL</button>
+              <button type="button" id="delete-current-cover-btn" class="secondary">Smazat obal tohoto CD</button>
             </div>
           </div>
         </details>
@@ -969,6 +978,37 @@ HTML_PAGE = r"""<!doctype html>
       reader.readAsDataURL(file);
     });
 
+    document.getElementById('upload-cover-url-btn').addEventListener('click', async () => {
+      const urlInput = document.getElementById('cover-url');
+      const imageUrl = urlInput.value.trim();
+      if (!imageUrl) { showBanner('Zadej URL obrázku.', true); return; }
+      const btn = document.getElementById('upload-cover-url-btn');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/cache/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ image_url: imageUrl }),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba stahování');
+        showBanner(out.message);
+        urlInput.value = '';
+        refreshStatus();
+      } catch (err) { showBanner(err.message, true); }
+      finally { btn.disabled = false; }
+    });
+
+    document.getElementById('delete-current-cover-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/cache/delete_current', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba mazání');
+        showBanner(out.message);
+        refreshStatus();
+      } catch (err) { showBanner(err.message, true); }
+    });
+
     document.getElementById('restart-svc-btn').addEventListener('click', async () => {
       try {
         const res = await fetch('/api/service/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -1369,6 +1409,7 @@ class WebConfigServer:
         get_status: Callable[[], dict[str, Any]] | None = None,
         on_clear_cache: Callable[[], int] | None = None,
         on_upload_cover: Callable[[bytes], str] | None = None,
+        on_delete_current_cover: Callable[[], bool] | None = None,
         get_preview_png: Callable[[], bytes] | None = None,
         get_diagnostics: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
@@ -1381,6 +1422,7 @@ class WebConfigServer:
         self.get_status = get_status or (lambda: {})
         self.on_clear_cache = on_clear_cache or (lambda: 0)
         self.on_upload_cover = on_upload_cover
+        self.on_delete_current_cover = on_delete_current_cover
         self.get_preview_png = get_preview_png
         self.get_diagnostics = get_diagnostics or (lambda: collect_system_diagnostics(env_path.parent, env_path))
         self._server: ThreadingHTTPServer | None = None
@@ -1598,11 +1640,23 @@ class WebConfigServer:
                     if parent.on_upload_cover is None:
                         self._send_json({"error": "Upload není podporován."}, HTTPStatus.BAD_REQUEST)
                         return
-                    b64 = str(data.get("image_base64") or "")
-                    if "," in b64:
-                        b64 = b64.split(",", 1)[1]
+                    image_url = str(data.get("image_url") or "").strip()
                     try:
-                        raw_bytes = base64.b64decode(b64, validate=True)
+                        if image_url:
+                            parsed_u = urlparse(image_url)
+                            if parsed_u.scheme not in ("http", "https") or not parsed_u.netloc:
+                                raise ValueError("Neplatná URL (povoleno jen http/https).")
+                            req = urllib.request.Request(
+                                image_url,
+                                headers={"User-Agent": "cdpcore-oled/1.0"},
+                            )
+                            with urllib.request.urlopen(req, timeout=6) as resp:
+                                raw_bytes = resp.read(10 * 1024 * 1024)
+                        else:
+                            b64 = str(data.get("image_base64") or "")
+                            if "," in b64:
+                                b64 = b64.split(",", 1)[1]
+                            raw_bytes = base64.b64decode(b64, validate=True)
                         filename = parent.on_upload_cover(raw_bytes)
                     except Exception as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -1611,6 +1665,19 @@ class WebConfigServer:
                         "ok": True,
                         "message": f"Vlastní obal uložen ({filename}).",
                     })
+                    return
+
+                if self.path == "/api/cache/delete_current":
+                    if parent.on_delete_current_cover is None:
+                        self._send_json({"error": "Mazání obalu není podporováno."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        deleted = parent.on_delete_current_cover()
+                    except Exception as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    msg = "Obal aktuálního CD byl smazán." if deleted else "Pro aktuální CD nebyl uložen žádný obal."
+                    self._send_json({"ok": True, "message": msg})
                     return
 
                 if self.path == "/api/service/control":
@@ -1708,6 +1775,7 @@ class WebUiDaemon:
             get_status=self.get_status,
             on_clear_cache=self.clear_cache,
             on_upload_cover=self.upload_cover,
+            on_delete_current_cover=self.delete_current_cover,
             get_preview_png=self.get_preview_png,
         )
 
@@ -1744,7 +1812,7 @@ class WebUiDaemon:
         send_oled_event("reload_cover", port=self.ipc_port)
         return removed
 
-    def upload_cover(self, raw_bytes: bytes) -> str:
+    def _current_cover_cache_path(self) -> Path:
         st = read_json_safe(self.runtime_dir / "status.json")
         disc_id = str(st.get("disc_id") or "")
         artist = str(st.get("artist") or st.get("album") or "")
@@ -1752,7 +1820,22 @@ class WebUiDaemon:
         total = st.get("tracks_total") or 0
         if not disc_id and not artist and not album:
             raise RuntimeError("Momentálně není vložené žádné CD s metadaty.")
+        if disc_id:
+            safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
+            return self.cover_cache_dir / f"{safe}.png"
+        digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
+        return self.cover_cache_dir / f"meta_{digest}.png"
 
+    def delete_current_cover(self) -> bool:
+        cache_path = self._current_cover_cache_path()
+        if cache_path.is_file():
+            cache_path.unlink()
+            send_oled_event("reload_cover", port=self.ipc_port)
+            return True
+        return False
+
+    def upload_cover(self, raw_bytes: bytes) -> str:
+        cache_path = self._current_cover_cache_path()
         with Image.open(BytesIO(raw_bytes)) as img:
             gray = ImageOps.fit(
                 img.convert("L"),
@@ -1763,12 +1846,6 @@ class WebUiDaemon:
             bmp = gray.convert("1", dither=Image.Dither.NONE)
 
         self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
-        if disc_id:
-            safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
-            cache_path = self.cover_cache_dir / f"{safe}.png"
-        else:
-            digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
-            cache_path = self.cover_cache_dir / f"meta_{digest}.png"
         bmp.save(cache_path, format="PNG")
         send_oled_event("reload_cover", port=self.ipc_port)
         return cache_path.name
