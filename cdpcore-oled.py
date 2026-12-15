@@ -672,6 +672,9 @@ class OledDaemon:
             get_last_ir=self.ir_controller.get_last_event,
             on_config_saved=self.apply_runtime_config,
             on_keymap_saved=self.ir_controller.set_keymap,
+            get_status=self.get_web_status,
+            on_clear_cache=self.clear_all_cover_cache,
+            on_upload_cover=self.upload_custom_cover,
         )
         self.web_server.start()
 
@@ -748,7 +751,65 @@ class OledDaemon:
 
         threading.Thread(target=post_worker, daemon=True).start()
 
-    def _cover_cache_path(self, disc_id: str, artist: str, album: str, total: Any) -> Path:
+    def get_web_status(self) -> dict[str, Any]:
+        """Return live daemon & cover cache status for the WebGUI."""
+        cache_files = list(self.cover_cache_dir.glob("*.png")) if self.cover_cache_dir.is_dir() else []
+        cache_bytes = sum(p.stat().st_size for p in cache_files if p.is_file())
+        return {
+            "api_ok": self.api_ok,
+            "state": str(self.status_data.get("state") or "idle"),
+            "title": str(self.status_data.get("title") or self.status_data.get("track_title") or ""),
+            "artist": str(self.status_data.get("artist") or ""),
+            "album": str(self.status_data.get("album") or ""),
+            "disc_id": str(self.status_data.get("disc_id") or ""),
+            "volume": self.last_volume,
+            "muted": bool(self.last_muted),
+            "cache_count": len(cache_files),
+            "cache_bytes": cache_bytes,
+        }
+
+    def clear_all_cover_cache(self) -> int:
+        """Delete all cached cover PNGs from disk and clear memory cache."""
+        removed = 0
+        if self.cover_cache_dir.is_dir():
+            for path in self.cover_cache_dir.glob("*.png"):
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        self.clear_cover_cache()
+        return removed
+
+    def upload_custom_cover(self, raw_bytes: bytes) -> str:
+        """Convert uploaded image to 36x36 1-bit PNG and save for current disc."""
+        disc_id = str(self.status_data.get("disc_id") or "")
+        artist = str(self.status_data.get("artist") or self.status_data.get("album") or "")
+        album = str(self.status_data.get("album") or "")
+        total = self.status_data.get("tracks_total") or self.status_data.get("total_tracks") or 0
+        if not disc_id and not artist and not album:
+            raise RuntimeError("Momentálně není vložené žádné CD s metadaty.")
+
+        with Image.open(BytesIO(raw_bytes)) as img:
+            gray = ImageOps.fit(
+                img.convert("L"),
+                (COVER_IMG_SIZE, COVER_IMG_SIZE),
+                method=Image.Resampling.LANCZOS,
+            )
+            gray = ImageOps.autocontrast(gray, cutoff=2)
+            bmp = gray.convert("1", dither=Image.Dither.NONE)
+
+        self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = self._cover_cache_path(disc_id, artist, album, total)
+        bmp.save(cache_path, format="PNG")
+        self._prune_cover_cache()
+
+        key = (disc_id, artist, album, total)
+        with self.cover_lock:
+            self.cover_key = key
+            self.cover_bitmap = bmp
+            self.cover_fetching_key = None
+        return cache_path.name
         """Build safe cache file path keyed by disc_id (or artist/album hash)."""
         if disc_id:
             safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
