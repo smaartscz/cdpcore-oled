@@ -49,7 +49,7 @@ def make_daemon(tmpdir: Path, testcase: unittest.TestCase | None = None, **env_o
     mock_serial._bus = mock_bus
     mock_device = MagicMock()
 
-    env_vars = {"OLED_IPC_PORT": "0", **env_overrides}
+    env_vars = {"OLED_IPC_PORT": "0", "OLED_NIGHT_SCHEDULE_ENABLED": "0", **env_overrides}
     with (
         patch.object(cdp, "i2c", return_value=mock_serial),
         patch.object(cdp, "sh1106", return_value=mock_device),
@@ -364,6 +364,13 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.skip_anim_until = now + 0.5
             self.assertEqual(daemon._target_frame_interval(now, "playing"), 0.050)
 
+    def test_display_test_mode_renders_pattern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
+            daemon.display_test_until = time.monotonic() + 3.0
+            daemon.render(time.monotonic(), "truly_empty")
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:
@@ -516,6 +523,26 @@ class TestIrControlAndWebUi(unittest.TestCase):
                 with urllib.request.urlopen(del_req, timeout=2) as resp:
                     del_out = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(del_out["ok"])
+
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/git/branches", timeout=2) as resp:
+                    br_out = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("main", br_out["branches"])
+
+                web_ui.write_env_dict(env_path, {"DISCOGS_TOKEN": "secret_tok"})
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/diagnostics/report", timeout=2) as resp:
+                    self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
+                    report_txt = resp.read().decode("utf-8")
+                    self.assertIn("DISCOGS_TOKEN=***", report_txt)
+                    self.assertNotIn("secret_tok", report_txt)
+
+                test_disp_req = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/display/test",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(test_disp_req, timeout=2) as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
             finally:
                 srv.stop()
 

@@ -824,6 +824,7 @@ class OledDaemon:
         self.skip_anim_start = 0.0
         self.skip_anim_until = 0.0
         self.skip_anim_dir = 1
+        self.display_test_until = 0.0
         self._last_welcome_disc: tuple[Any, ...] | None = None
         self.disc_welcome_start = 0.0
         self.disc_welcome_until = 0.0
@@ -862,6 +863,10 @@ class OledDaemon:
                 self.apply_runtime_config(dict(os.environ))
             elif event == "reload_cover":
                 self.clear_cover_cache()
+            elif event == "display_test":
+                if self.is_asleep and not self.manual_display_off:
+                    self._wake_display()
+                self.display_test_until = time.monotonic() + 3.0
             elif event == "ir_action":
                 action = str(msg.get("action") or "")
                 if action:
@@ -1439,6 +1444,26 @@ class OledDaemon:
     def _draw_frame(self, draw: ImageDraw.ImageDraw, now: float, mode: str) -> None:
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
+
+        if now < self.display_test_until:
+            phase = int((self.display_test_until - now) * 2.0) % 3
+            if phase == 0:
+                draw.rectangle((0, 0, WIDTH - 1, HEIGHT - 1), fill="white")
+                draw.rectangle((14, 18, WIDTH - 15, HEIGHT - 19), fill="black")
+                draw_centered_text(draw, "OLED TEST", 22, self.font_11_bold, WIDTH // 2)
+                draw_centered_text(draw, "128x64 SH1106", 36, self.font_10, WIDTH // 2)
+            elif phase == 1:
+                for x in range(0, WIDTH, 8):
+                    draw.line((x, 0, x, HEIGHT - 1), fill="white")
+                for y in range(0, HEIGHT, 8):
+                    draw.line((0, y, WIDTH - 1, y), fill="white")
+            else:
+                draw.rectangle((0, 0, WIDTH - 1, HEIGHT - 1), outline="white", fill="black")
+                draw.line((0, 0, WIDTH - 1, HEIGHT - 1), fill="white")
+                draw.line((WIDTH - 1, 0, 0, HEIGHT - 1), fill="white")
+                draw.rectangle((28, 22, WIDTH - 29, HEIGHT - 23), outline="white", fill="black")
+                draw_centered_text(draw, "OK", 26, self.font_11_bold, WIDTH // 2)
+            return
 
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
