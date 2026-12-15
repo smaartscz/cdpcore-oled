@@ -1154,7 +1154,9 @@ class OledDaemon:
                 return "non_audio"
             if self.physical_disc == "tray_open":
                 return "tray_open"
-            if self.physical_disc == "not_ready" or time.monotonic() < self.disc_inserting_until:
+            if self.physical_disc in ("not_ready", "audio"):
+                return "loading"
+            if time.monotonic() < self.disc_inserting_until:
                 return "inserting"
             return "truly_empty"
 

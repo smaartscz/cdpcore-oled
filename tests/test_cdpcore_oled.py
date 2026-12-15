@@ -343,7 +343,10 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
 
             daemon.disc_inserting_until = 0.0
             daemon.physical_disc = "not_ready"
-            self.assertEqual(daemon.resolve_screen_mode(), "inserting")
+            self.assertEqual(daemon.resolve_screen_mode(), "loading")
+
+            daemon.physical_disc = "audio"
+            self.assertEqual(daemon.resolve_screen_mode(), "loading")
 
 
 class TestIrControlAndWebUi(unittest.TestCase):
