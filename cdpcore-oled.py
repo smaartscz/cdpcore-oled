@@ -391,11 +391,12 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
             if frame_dt - dt > 0:
                 time.sleep(frame_dt - dt)
 
-    # Phase 1 (0.85 s): Fullscreen 'Vypínám...'
+    # Phase 1 (0.85 s): Fullscreen 'Vypínám...' in rounded frame
     def phase1(_p: float) -> None:
         with canvas(device) as draw:
-            draw.rectangle(
+            draw.rounded_rectangle(
                 (full_left, full_top, full_right, full_bottom),
+                radius=6,
                 outline="white",
                 fill="black",
             )
@@ -409,8 +410,9 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
             if half_h <= 1:
                 draw.line((full_left, cy, full_right, cy), fill="white", width=1)
             else:
-                draw.rectangle(
+                draw.rounded_rectangle(
                     (full_left, cy - half_h, full_right, cy + half_h),
+                    radius=min(6, half_h),
                     outline="white",
                     fill="black",
                 )
