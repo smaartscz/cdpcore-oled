@@ -202,6 +202,20 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             self.assertEqual(daemon.skip_anim_dir, 1)
             self.assertGreater(daemon.skip_anim_until, time.monotonic())
 
+    def test_drive_disconnected_detection_and_render(self) -> None:
+        with patch.object(cdp, "fcntl", object()), patch("os.path.exists", return_value=False):
+            self.assertEqual(cdp.check_physical_disc("/dev/sr0"), "disconnected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp), self)
+            daemon.api_ok = True
+            daemon.status_data = {"state": "idle"}
+            daemon.physical_disc = "disconnected"
+            mode = daemon.resolve_screen_mode()
+            self.assertEqual(mode, "drive_disconnected")
+            daemon.render(time.monotonic(), mode)
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
 
 class TestIrControlAndWebUi(unittest.TestCase):
     def test_keymap_persistence_and_debounce(self) -> None:
