@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
@@ -48,6 +49,12 @@ ENV_KEYS = (
     "DISCOGS_TOKEN",
     "IR_ENABLED",
     "IR_DEVICE",
+)
+
+MANAGED_SERVICES = (
+    "cdpcore-oled.service",
+    "cdpcore-oled-ir.service",
+    "cdpcore-oled-web.service",
 )
 
 IR_ACTIONS = (
@@ -400,6 +407,47 @@ HTML_PAGE = r"""<!doctype html>
 
     .pill.ok { background: var(--ok-bg); }
     .pill.err { background: var(--err-bg); }
+
+    .svc-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+
+    .svc-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+    }
+
+    .svc-btn {
+      padding: 0.2rem 0.5rem;
+      font-size: 0.78rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .svc-btn:hover { background: var(--bg); }
+
+    .log-box {
+      margin-block-start: 0.75rem;
+      padding: 0.65rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      line-height: 1.4;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
   </style>
 </head>
 <body>
@@ -446,6 +494,16 @@ HTML_PAGE = r"""<!doctype html>
             <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
             <div id="diag-content" class="diag-grid" aria-live="polite">
               <span class="diag-label">Stav</span><span>Klikni pro načtení…</span>
+            </div>
+            <div id="svc-log-panel" hidden style="margin-block-start: 0.75rem;">
+              <div class="actions" style="justify-content: space-between; align-items: center;">
+                <strong id="svc-log-title" style="font-size: 0.9rem;">Logy služby</strong>
+                <div class="actions">
+                  <button type="button" id="refresh-log-btn" class="svc-btn">Obnovit logy</button>
+                  <button type="button" id="close-log-btn" class="svc-btn">Zavřít</button>
+                </div>
+              </div>
+              <pre id="svc-log-box" class="log-box"></pre>
             </div>
           </div>
         </details>
@@ -793,15 +851,62 @@ HTML_PAGE = r"""<!doctype html>
       return `<span class="pill ${cls}">${label}</span>`;
     }
 
+    let activeLogService = '';
+
+    async function loadServiceLogs(service) {
+      activeLogService = service;
+      const panel = document.getElementById('svc-log-panel');
+      const title = document.getElementById('svc-log-title');
+      const box = document.getElementById('svc-log-box');
+      title.textContent = `Logy: ${service}`;
+      box.textContent = 'Načítám logy…';
+      panel.hidden = false;
+      try {
+        const res = await fetch(`/api/service/logs?service=${encodeURIComponent(service)}&lines=60`);
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba načítání logů');
+        box.textContent = out.logs || '(prázdné)';
+        box.scrollTop = box.scrollHeight;
+      } catch (err) {
+        box.textContent = 'Chyba: ' + err.message;
+      }
+    }
+
+    async function controlService(service, action) {
+      try {
+        const res = await fetch('/api/service/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ service, action }),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba ovládání služby');
+        showBanner(out.message);
+        if (service === 'cdpcore-oled-web.service') {
+          setTimeout(loadDiagnostics, 1500);
+        } else {
+          loadDiagnostics();
+        }
+      } catch (err) { showBanner(err.message, true); }
+    }
+
     async function loadDiagnostics() {
       const box = document.getElementById('diag-content');
       box.innerHTML = '<span class="diag-label">Načítám…</span><span></span>';
       try {
         const res = await fetch('/api/diagnostics');
         const d = await res.json();
-        const svcHtml = Object.entries(d.services || {})
-          .map(([name, st]) => pillHtml(`${name.replace('cdpcore-', '').replace('.service', '')}: ${st}`, st === 'active' ? true : (st === 'unknown' ? null : false)))
-          .join('');
+        const svcHtml = '<div class="svc-list">' + Object.entries(d.services || {})
+          .map(([name, st]) => {
+            const shortName = name.replace('cdpcore-', '').replace('.service', '');
+            const badge = pillHtml(`${shortName}: ${st}`, st === 'active' ? true : (st === 'unknown' ? null : false));
+            return `<div class="svc-row">${badge}`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="start">Start</button>`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="stop">Stop</button>`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="restart">Restart</button>`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="logs">Logy</button></div>`;
+          })
+          .join('') + '</div>';
         const drive = d.cd_drive || {};
         const driveHtml = pillHtml(`${drive.device || '/dev/sr0'}: ${drive.present ? 'připojena' : 'nenalezena'}`, !!drive.present);
         const i2c = d.i2c || {};
@@ -809,17 +914,32 @@ HTML_PAGE = r"""<!doctype html>
         const devs = (d.input_devices || []).map(([path, name]) => `${name || path} (${path})`).join(', ') || 'žádné';
         const tempText = (d.soc_temp_c !== null && d.soc_temp_c !== undefined) ? `${d.soc_temp_c} °C` : '—';
         box.innerHTML = [
-          `<span class="diag-label">Služby</span><span>${svcHtml || '—'}</span>`,
+          `<span class="diag-label">Služby</span><div>${svcHtml || '—'}</div>`,
           `<span class="diag-label">Verze</span><span><code>${d.git_version || '—'}</code></span>`,
           `<span class="diag-label">Teplota SoC</span><span>${tempText}</span>`,
           `<span class="diag-label">I2C sběrnice</span><span>${i2cText}</span>`,
           `<span class="diag-label">CD mechanika</span><span>${driveHtml}</span>`,
           `<span class="diag-label">IR vstupy</span><span>${devs}</span>`,
         ].join('');
+        box.querySelectorAll('.svc-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const svc = btn.dataset.svc;
+            const act = btn.dataset.act;
+            if (act === 'logs') loadServiceLogs(svc);
+            else controlService(svc, act);
+          });
+        });
       } catch (err) {
         box.innerHTML = `<span class="diag-label">Chyba</span><span>${err.message}</span>`;
       }
     }
+
+    document.getElementById('refresh-log-btn').addEventListener('click', () => {
+      if (activeLogService) loadServiceLogs(activeLogService);
+    });
+    document.getElementById('close-log-btn').addEventListener('click', () => {
+      document.getElementById('svc-log-panel').hidden = true;
+    });
 
     document.getElementById('diagnostics-details').addEventListener('toggle', (e) => {
       if (e.target.open) loadDiagnostics();
@@ -926,7 +1046,7 @@ def collect_system_diagnostics(app_dir: Path, env_path: Path) -> dict[str, Any]:
     """Collect service health, version, thermal, I2C, drive, and IR input diagnostics."""
     services: dict[str, str] = {}
     systemctl = shutil.which("systemctl")
-    for svc in ("cdpcore-oled.service", "cdpcore-oled-ir.service", "cdpcore-oled-web.service"):
+    for svc in MANAGED_SERVICES:
         if not systemctl:
             services[svc] = "unknown"
             continue
@@ -1164,6 +1284,34 @@ class WebConfigServer:
                     self._send_json(parent.get_diagnostics())
                     return
 
+                if self.path.startswith("/api/service/logs"):
+                    qs = parse_qs(urlparse(self.path).query)
+                    svc = (qs.get("service") or [""])[0]
+                    if svc not in MANAGED_SERVICES:
+                        self._send_json({"error": "Neplatná služba."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        lines = max(10, min(200, int((qs.get("lines") or ["60"])[0])))
+                    except ValueError:
+                        lines = 60
+                    journalctl = shutil.which("journalctl")
+                    if not journalctl:
+                        self._send_json({"service": svc, "logs": "journalctl není dostupný."})
+                        return
+                    try:
+                        res = subprocess.run(
+                            [journalctl, "-u", svc, "-n", str(lines), "--no-pager"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                        )
+                        logs = res.stdout or res.stderr or "(žádné záznamy)"
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json({"service": svc, "logs": logs})
+                    return
+
                 if self.path.startswith("/api/preview.png"):
                     if parent.get_preview_png is None:
                         self._send_json({"error": "Preview unavailable"}, HTTPStatus.NOT_FOUND)
@@ -1250,6 +1398,31 @@ class WebConfigServer:
                         "ok": True,
                         "message": f"Vlastní obal uložen ({filename}).",
                     })
+                    return
+
+                if self.path == "/api/service/control":
+                    svc = str(data.get("service") or "")
+                    action = str(data.get("action") or "")
+                    if svc not in MANAGED_SERVICES or action not in ("start", "stop", "restart"):
+                        self._send_json({"error": "Neplatná služba nebo akce."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    systemctl = shutil.which("systemctl")
+                    if not systemctl:
+                        self._send_json({"error": "systemctl není dostupný."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if svc == "cdpcore-oled-web.service":
+                        def _ctl_web() -> None:
+                            threading.Event().wait(0.25)
+                            subprocess.Popen([systemctl, action, svc])
+
+                        threading.Thread(target=_ctl_web, daemon=True).start()
+                    else:
+                        try:
+                            subprocess.run([systemctl, action, svc], check=True, capture_output=True, text=True, timeout=5)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            self._send_json({"error": f"Akce selhala: {exc}"}, HTTPStatus.BAD_REQUEST)
+                            return
+                    self._send_json({"ok": True, "message": f"Služba {svc}: akce '{action}' provedena."})
                     return
 
                 if self.path == "/api/service/restart":

@@ -250,6 +250,31 @@ class TestIrControlAndWebUi(unittest.TestCase):
                     self.assertIn("i2c", diag)
                     self.assertIn("cd_drive", diag)
 
+                with urllib.request.urlopen(
+                    "http://127.0.0.1:18099/api/service/logs?service=cdpcore-oled.service",
+                    timeout=2,
+                ) as resp:
+                    logs_out = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(logs_out["service"], "cdpcore-oled.service")
+                    self.assertIn("logs", logs_out)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(
+                        "http://127.0.0.1:18099/api/service/logs?service=ssh.service",
+                        timeout=2,
+                    )
+                self.assertEqual(ctx.exception.code, 400)
+
+                bad_ctl = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/service/control",
+                    data=json.dumps({"service": "ssh.service", "action": "stop"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(bad_ctl, timeout=2)
+                self.assertEqual(ctx2.exception.code, 400)
+
                 with urllib.request.urlopen("http://127.0.0.1:18099/api/preview.png?t=1", timeout=2) as resp:
                     self.assertEqual(resp.headers.get("Content-Type"), "image/png")
                     self.assertTrue(resp.read().startswith(b"\x89PNG"))
