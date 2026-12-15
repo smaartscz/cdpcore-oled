@@ -314,11 +314,11 @@ def _norm_text(value: str) -> str:
 
 def search_online_cover(artist: str, album: str) -> Image.Image | None:
     """Search iTunes public API for a usable 1-bit album cover matching album name."""
-    query = " ".join(part.strip() for part in (artist, album) if part and part.strip())
-    if not query:
-        return None
     norm_artist = _norm_text(artist)
     norm_album = _norm_text(album)
+    if not norm_album:
+        return None
+    query = " ".join(part.strip() for part in (artist, album) if part and part.strip())
     try:
         resp = requests.get(
             "https://itunes.apple.com/search",
