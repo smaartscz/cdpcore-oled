@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Automated unit & integration tests for cdpcore-oled, ir_control, and web_ui."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from PIL import Image, ImageDraw
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import ir_control  # noqa: E402
+import web_ui  # noqa: E402
+
+
+def load_cdpcore_oled_module():
+    """Load cdpcore-oled.py (hyphenated filename) with mocked luma hardware."""
+    spec = importlib.util.spec_from_file_location("cdpcore_oled", ROOT / "cdpcore-oled.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cdp = load_cdpcore_oled_module()
+
+
+def make_daemon(tmpdir: Path, **env_overrides: str):
+    """Instantiate OledDaemon with mocked I2C/SH1106/WebGUI/IR threads."""
+    env_file = tmpdir / ".env"
+    lines = [f"{k}={v}" for k, v in env_overrides.items()]
+    if lines:
+        env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    mock_bus = MagicMock()
+    mock_serial = MagicMock()
+    mock_serial._bus = mock_bus
+    mock_device = MagicMock()
+
+    with (
+        patch.object(cdp, "i2c", return_value=mock_serial),
+        patch.object(cdp, "sh1106", return_value=mock_device),
+        patch.object(cdp.IrController, "start"),
+        patch.object(cdp.WebConfigServer, "start"),
+        patch.dict(os.environ, env_overrides, clear=False),
+    ):
+        daemon = cdp.OledDaemon()
+        daemon.app_dir = tmpdir
+        daemon.env_path = env_file
+        daemon.keymap_path = tmpdir / "ir_keymap.json"
+        daemon.cover_cache_dir = tmpdir / "cover_cache"
+    return daemon, mock_device, mock_bus
+
+
+class TestHelpersAndImageProcessing(unittest.TestCase):
+    def test_norm_text_strips_diacritics_and_punctuation(self) -> None:
+        self.assertEqual(cdp._norm_text("Völkerball"), "volkerball")
+        self.assertEqual(cdp._norm_text("[Rammstein]"), "rammstein")
+        self.assertEqual(cdp._norm_text("That’s the Spirit!"), "that s the spirit")
+
+    def test_format_mmss(self) -> None:
+        self.assertEqual(cdp.format_mmss(0), "00:00")
+        self.assertEqual(cdp.format_mmss(130), "02:10")
+        self.assertEqual(cdp.format_mmss(-5), "00:00")
+        self.assertEqual(cdp.format_mmss(None), "00:00")
+
+    def test_process_cover_bytes_rejects_flat_and_accepts_artwork(self) -> None:
+        # Flat black cover (like That's the Spirit) -> None
+        flat = Image.new("RGB", (100, 100), (5, 5, 5))
+        buf_flat = BytesIO()
+        flat.save(buf_flat, format="PNG")
+        self.assertIsNone(cdp.process_cover_bytes(buf_flat.getvalue()))
+
+        # High-contrast checkerboard artwork -> valid 36x36 1-bit image
+        art = Image.new("L", (100, 100), 0)
+        draw = ImageDraw.Draw(art)
+        draw.rectangle((10, 10, 89, 89), fill=240)
+        draw.rectangle((30, 30, 69, 69), fill=0)
+        buf_art = BytesIO()
+        art.save(buf_art, format="PNG")
+        mono = cdp.process_cover_bytes(buf_art.getvalue())
+        self.assertIsNotNone(mono)
+        self.assertEqual(mono.size, (36, 36))
+        self.assertEqual(mono.mode, "1")
+
+
+class TestDaemonStateAndDisplay(unittest.TestCase):
+    def test_api_timeout_after_20s_and_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(Path(tmp))
+            daemon.api_ok = False
+            mode1 = daemon.resolve_screen_mode()
+            self.assertEqual(mode1, "connecting")
+
+            # Simulate 21 seconds elapsed
+            daemon.connecting_since = time.monotonic() - 21.0
+            self.assertEqual(daemon.resolve_screen_mode(), "api_timeout")
+
+            # Recovery resets connecting_since
+            daemon.api_ok = True
+            daemon.status_data = {"state": "playing", "track_number": 1}
+            self.assertEqual(daemon.resolve_screen_mode(), "playing")
+            self.assertIsNone(daemon.connecting_since)
+
+    def test_ir_power_standby_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, dev, _bus = make_daemon(Path(tmp))
+            self.assertFalse(daemon.manual_display_off)
+
+            daemon.handle_ir_action("power")
+            self.assertTrue(daemon.manual_display_off)
+            self.assertTrue(daemon.is_asleep)
+            dev.clear.assert_called()
+            dev.hide.assert_called()
+
+            daemon.handle_ir_action("power")
+            self.assertFalse(daemon.manual_display_off)
+            self.assertFalse(daemon.is_asleep)
+            dev.show.assert_called()
+
+    def test_playback_night_dim_and_disable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(Path(tmp), OLED_CONTRAST="80", OLED_PLAYBACK_DIM_SEC="15")
+            daemon.api_ok = True
+            daemon.status_data = {"state": "playing", "track_number": 1}
+            now = time.monotonic()
+            daemon._last_playback_track = 1
+            daemon.last_playback_activity = now - 20.0
+
+            daemon.update_idle_management(now, "playing")
+            self.assertEqual(daemon._target_contrast, 44)  # round(80 * 0.55)
+            self.assertTrue(daemon.is_dimmed)
+
+            # Disabling night dim via 0 restores full contrast
+            daemon.apply_runtime_config({"OLED_PLAYBACK_DIM_SEC": "0"})
+            daemon.update_idle_management(now, "playing")
+            self.assertEqual(daemon._target_contrast, 80)
+            self.assertFalse(daemon.is_dimmed)
+
+    def test_dirty_page_batching_skips_unchanged_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, bus = make_daemon(Path(tmp))
+            daemon.api_ok = True
+            daemon.status_data = {"state": "tray_open"}
+            now = time.monotonic()
+
+            daemon.render(now, "tray_open")
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
+            # Identical frame should produce zero I2C calls
+            daemon.render(now + 0.05, "tray_open")
+            self.assertEqual(bus.i2c_rdwr.call_count, 1)
+
+    def test_cover_cache_upload_and_lru_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(Path(tmp))
+            daemon.status_data = {
+                "disc_id": "TEST_DISC_123",
+                "artist": "Test Artist",
+                "album": "Test Album",
+                "tracks_total": 10,
+            }
+            img = Image.new("RGB", (60, 60), (200, 200, 200))
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+
+            fname = daemon.upload_custom_cover(buf.getvalue())
+            self.assertEqual(fname, "TEST_DISC_123.png")
+            self.assertTrue((daemon.cover_cache_dir / "TEST_DISC_123.png").is_file())
+
+            # Test LRU pruning
+            for i in range(cdp.MAX_CACHED_COVERS + 5):
+                p = daemon.cover_cache_dir / f"extra_{i}.png"
+                p.write_bytes(b"x")
+                os.utime(p, (1000 + i, 1000 + i))
+            daemon._prune_cover_cache()
+            remaining = list(daemon.cover_cache_dir.glob("*.png"))
+            self.assertEqual(len(remaining), cdp.MAX_CACHED_COVERS)
+
+    def test_ir_volume_and_skip_overlays(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(Path(tmp))
+            daemon.last_volume = 40
+            with patch.object(daemon.session, "post"):
+                daemon.handle_ir_action("volume_up")
+                self.assertEqual(daemon.last_volume, 45)
+                self.assertGreater(daemon.volume_overlay_until, time.monotonic())
+
+                daemon.handle_ir_action("next")
+                self.assertEqual(daemon.skip_anim_dir, 1)
+                self.assertGreater(daemon.skip_anim_until, time.monotonic())
+
+
+class TestIrControlAndWebUi(unittest.TestCase):
+    def test_keymap_persistence_and_debounce(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            km_path = Path(tmp) / "ir_keymap.json"
+            ir_control.save_ir_keymap(km_path, {"0x461": "volume_up", "KEY_NEXTSONG": "next"})
+            loaded = ir_control.load_ir_keymap(km_path)
+            self.assertEqual(loaded, {"0x461": "volume_up", "KEY_NEXTSONG": "next"})
+
+            actions: list[str] = []
+            ctrl = ir_control.IrController(on_action=actions.append, keymap=loaded)
+            ctrl._dispatch_code("", "0x461", 1)
+            ctrl._dispatch_code("", "0x461", 1)  # debounced (<0.08s)
+            ctrl._dispatch_code("KEY_NEXTSONG", "", 0)  # release ignored
+            ctrl._dispatch_code("KEY_NEXTSONG", "", 1)
+            self.assertEqual(actions, ["volume_up", "next"])
+
+    def test_web_ui_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_path = tmp_path / ".env"
+            km_path = tmp_path / "ir_keymap.json"
+            srv = web_ui.WebConfigServer(
+                port=0,
+                env_path=env_path,
+                keymap_path=km_path,
+                get_last_ir=lambda: {"scancode": "0x461", "timestamp": 123.0},
+                on_config_saved=lambda _cfg: None,
+                on_keymap_saved=lambda _km: None,
+                get_status=lambda: {"api_ok": True, "state": "playing", "cache_count": 2},
+                on_clear_cache=lambda: 2,
+            )
+            # Bind ephemeral port by passing port=0 directly to ThreadingHTTPServer
+            srv.port = 18099
+            srv.start()
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:18099/api/status", timeout=2) as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(st["state"], "playing")
+                    self.assertEqual(st["cache_count"], 2)
+
+                req = urllib.request.Request(
+                    "http://127.0.0.1:18099/api/ir/keymap",
+                    data=json.dumps({"0x461": "volume_up"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2) as resp:
+                    out = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(out["ok"])
+                self.assertEqual(ir_control.load_ir_keymap(km_path), {"0x461": "volume_up"})
+            finally:
+                srv.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
