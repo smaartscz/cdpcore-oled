@@ -21,6 +21,9 @@ from luma.core.interface.serial import i2c
 from luma.core.render import canvas
 from luma.oled.device import sh1106
 
+from ir_control import IrController, load_ir_keymap
+from web_ui import WebConfigServer
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-Linux development fallback
@@ -520,7 +523,10 @@ class OledDaemon:
     """Manages state polling, burn-in protection, and OLED rendering."""
 
     def __init__(self) -> None:
-        load_env_file(Path(__file__).resolve().parent / ".env")
+        self.app_dir = Path(__file__).resolve().parent
+        self.env_path = self.app_dir / ".env"
+        self.keymap_path = self.app_dir / "ir_keymap.json"
+        load_env_file(self.env_path)
 
         i2c_port = int(os.environ.get("OLED_I2C_PORT", "1"))
         i2c_addr = parse_i2c_address(os.environ.get("OLED_I2C_ADDRESS", "0x3C"))
@@ -533,10 +539,14 @@ class OledDaemon:
 
         parsed = urlparse(self.api_url)
         self.api_host_port = parsed.netloc or "127.0.0.1:8000"
+        self.api_base_url = urlunparse(parsed._replace(path="", query="", fragment=""))
         self.cover_url = os.environ.get("CDPCORE_COVER_URL") or urlunparse(
             parsed._replace(path="/cover", query="", fragment="")
         )
         self.discogs_token = os.environ.get("DISCOGS_TOKEN", "").strip()
+        self.web_port = int(os.environ.get("OLED_WEB_PORT", "8090"))
+        self.ir_enabled = os.environ.get("IR_ENABLED", "1").lower() in ("1", "true", "yes")
+        self.ir_device = os.environ.get("IR_DEVICE", "").strip()
 
         serial = i2c(port=i2c_port, address=i2c_addr)
         self.device = sh1106(serial, width=WIDTH, height=HEIGHT)
@@ -579,6 +589,70 @@ class OledDaemon:
         self.last_volume: int | None = None
         self.last_muted: bool | None = None
         self.volume_overlay_until = 0.0
+
+        self.ir_controller = IrController(
+            on_action=self.handle_ir_action,
+            device_path=self.ir_device,
+            keymap=load_ir_keymap(self.keymap_path),
+        )
+        if self.ir_enabled:
+            self.ir_controller.start()
+
+        self.web_server = WebConfigServer(
+            port=self.web_port,
+            env_path=self.env_path,
+            keymap_path=self.keymap_path,
+            get_last_ir=self.ir_controller.get_last_event,
+            on_config_saved=self.apply_runtime_config,
+            on_keymap_saved=self.ir_controller.set_keymap,
+        )
+        self.web_server.start()
+
+    def apply_runtime_config(self, cfg: dict[str, str]) -> None:
+        """Apply live-updatable settings saved from WebGUI."""
+        if "OLED_CONTRAST" in cfg:
+            try:
+                self.contrast_normal = max(1, min(255, int(cfg["OLED_CONTRAST"])))
+                if not self.is_dimmed and not self.is_asleep:
+                    self.device.contrast(self.contrast_normal)
+            except ValueError:
+                pass
+        if "DISCOGS_TOKEN" in cfg:
+            self.discogs_token = cfg["DISCOGS_TOKEN"].strip()
+        if "CD_DEVICE" in cfg and cfg["CD_DEVICE"].strip():
+            self.cd_device = cfg["CD_DEVICE"].strip()
+        if "CDPCORE_API_URL" in cfg and cfg["CDPCORE_API_URL"].strip():
+            self.api_url = cfg["CDPCORE_API_URL"].strip()
+            parsed = urlparse(self.api_url)
+            self.api_host_port = parsed.netloc or self.api_host_port
+            self.api_base_url = urlunparse(parsed._replace(path="", query="", fragment=""))
+            self.cover_url = urlunparse(parsed._replace(path="/cover", query="", fragment=""))
+
+    def handle_ir_action(self, action: str) -> None:
+        """Translate mapped IR remote action into CDPcore API request."""
+        if action == "power":
+            self.shutdown_requested = True
+            return
+
+        endpoint = action
+        payload: dict[str, Any] | None = None
+        if action == "play_pause":
+            raw_state = str(self.status_data.get("state") or "").lower()
+            endpoint = "pause" if raw_state == "playing" else "play"
+        elif action in ("volume_up", "volume_down"):
+            cur = self.last_volume if self.last_volume is not None else 50
+            delta = 5 if action == "volume_up" else -5
+            endpoint = "volume"
+            payload = {"volume": max(0, min(100, cur + delta))}
+
+        try:
+            requests.post(
+                f"{self.api_base_url}/{endpoint}",
+                json=payload,
+                timeout=API_TIMEOUT_SEC,
+            )
+        except requests.RequestException:
+            pass
 
     def ensure_cover_for_album(
         self,
@@ -968,6 +1042,8 @@ class OledDaemon:
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
+        self.ir_controller.stop()
+        self.web_server.stop()
         play_shutdown_animation(self.device, self.font_15)
         return 0
 
