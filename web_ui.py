@@ -38,6 +38,8 @@ IR_ACTIONS = (
     ("stop", "Stop"),
     ("next", "Další skladba"),
     ("prev", "Předchozí skladba"),
+    ("seek_fwd", "Přetočit vpřed"),
+    ("seek_back", "Přetočit vzad"),
     ("eject", "Vysunout CD (Eject)"),
     ("volume_up", "Hlasitost +"),
     ("volume_down", "Hlasitost −"),
@@ -629,6 +631,7 @@ class WebConfigServer:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

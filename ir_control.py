@@ -137,19 +137,20 @@ def find_ir_device(configured_path: str = "") -> str | None:
 
 
 def load_ir_keymap(path: Path) -> dict[str, str]:
-    """Load custom IR keymap JSON (merged over DEFAULT_KEYMAP)."""
-    merged = dict(DEFAULT_KEYMAP)
+    """Load custom IR keymap JSON, or fall back to DEFAULT_KEYMAP if not created yet."""
     if not path.is_file():
-        return merged
+        return dict(DEFAULT_KEYMAP)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            for k, v in data.items():
-                if isinstance(k, str) and isinstance(v, str) and v:
-                    merged[k] = v
+            return {
+                k: v
+                for k, v in data.items()
+                if isinstance(k, str) and isinstance(v, str) and k and v
+            }
     except (OSError, ValueError):
         pass
-    return merged
+    return dict(DEFAULT_KEYMAP)
 
 
 def save_ir_keymap(path: Path, keymap: dict[str, str]) -> None:
