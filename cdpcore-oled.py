@@ -1115,9 +1115,13 @@ class OledDaemon:
                 cd_angle,
             )
 
-        # Right Row 1 (y0 + 1): state icon + track/total + elapsed (or PŘIPR.)
+        # Right Row 1 (y0 + 1): state icon (or muted speaker) + track/total + elapsed (or PŘIPR.)
         buffering = bool(self.status_data.get("buffering", False))
-        icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
+        is_muted = bool(self.last_muted) or (self.last_volume == 0)
+        if is_muted:
+            icon_w = draw_speaker_icon(draw, rx, y0 + 1, True)
+        else:
+            icon_w = draw_state_icon(draw, mode, rx, y0 + 2)
         draw.text((rx + icon_w + 3, y0 + 1), track_label, font=self.font_10, fill="white")
         if mode in ("stopped", "loaded"):
             top_right = "PŘIPR."
@@ -1162,11 +1166,7 @@ class OledDaemon:
                 ARTIST_SCROLL_SPEED,
             )
 
-        # Right Row 4 (y0 + 38): Persistent MUTE indicator (left) + Total duration (right)
-        is_muted = bool(self.last_muted) or (self.last_volume == 0)
-        if is_muted:
-            draw_speaker_icon(draw, rx, y0 + 37, True)
-            draw.text((rx + 15, y0 + 38), "MUTE", font=self.font_10, fill="white")
+        # Right Row 4 (y0 + 38): Total duration
         if mode not in ("stopped", "loaded") and duration > 0:
             dur_label = format_mmss(duration)
             dw, _ = text_size(draw, dur_label, self.font_10)
