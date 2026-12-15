@@ -18,11 +18,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageOps
 
 from ir_control import (
     DEFAULT_KEYMAP,
+    IR_NAME_HINTS,
+    find_ir_device,
     list_input_devices,
     load_ir_keymap,
     save_ir_keymap,
@@ -46,6 +49,12 @@ ENV_KEYS = (
     "DISCOGS_TOKEN",
     "IR_ENABLED",
     "IR_DEVICE",
+)
+
+MANAGED_SERVICES = (
+    "cdpcore-oled.service",
+    "cdpcore-oled-ir.service",
+    "cdpcore-oled-web.service",
 )
 
 IR_ACTIONS = (
@@ -371,6 +380,136 @@ HTML_PAGE = r"""<!doctype html>
       font-weight: 600;
       padding-block: 0.25rem;
     }
+
+    .diag-section {
+      margin-block-start: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .diag-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 0.55rem;
+    }
+
+    .diag-card {
+      padding: 0.55rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+
+    .diag-card.wide {
+      grid-column: 1 / -1;
+    }
+
+    .diag-label {
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .diag-value {
+      font-size: 0.92rem;
+      font-weight: 500;
+      word-break: break-word;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.14rem 0.52rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+    }
+
+    .pill.ok { background: var(--ok-bg); }
+    .pill.err { background: var(--err-bg); }
+
+    .svc-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      display: inline-block;
+    }
+    .pill.ok .svc-dot { background: #22c55e; }
+    .pill.err .svc-dot { background: #ef4444; }
+
+    .svc-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .svc-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.5rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    .svc-info {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 600;
+      font-size: 0.9rem;
+    }
+
+    .svc-actions {
+      display: inline-flex;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .svc-btn {
+      padding: 0.25rem 0.58rem;
+      font-size: 0.78rem;
+      font-weight: 500;
+      border: 0;
+      border-inline-start: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .svc-btn:first-child { border-inline-start: 0; }
+    .svc-btn:hover { background: var(--bg); }
+    .svc-btn.danger:hover { background: var(--err-bg); }
+    .svc-btn.primary { font-weight: 600; color: var(--brand); }
+
+    .log-box {
+      margin-block-start: 0.75rem;
+      padding: 0.65rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      line-height: 1.4;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
   </style>
 </head>
 <body>
@@ -409,6 +548,25 @@ HTML_PAGE = r"""<!doctype html>
             <div class="actions">
               <input type="file" id="cover-file" accept="image/*" style="max-width: 320px;">
               <button type="button" id="upload-cover-btn">Nahrát obal</button>
+            </div>
+          </div>
+        </details>
+        <details class="cover-upload" id="diagnostics-details">
+          <summary>Systémová diagnostika</summary>
+          <div style="margin-block-start: 0.65rem;">
+            <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
+            <div id="diag-content" class="diag-grid" aria-live="polite">
+              <span class="diag-label">Stav</span><span>Klikni pro načtení…</span>
+            </div>
+            <div id="svc-log-panel" hidden style="margin-block-start: 0.75rem;">
+              <div class="actions" style="justify-content: space-between; align-items: center;">
+                <strong id="svc-log-title" style="font-size: 0.9rem;">Logy služby</strong>
+                <div class="actions">
+                  <button type="button" id="refresh-log-btn" class="svc-btn">Obnovit logy</button>
+                  <button type="button" id="close-log-btn" class="svc-btn">Zavřít</button>
+                </div>
+              </div>
+              <pre id="svc-log-box" class="log-box"></pre>
             </div>
           </div>
         </details>
@@ -758,6 +916,114 @@ HTML_PAGE = r"""<!doctype html>
       }
     });
 
+    function pillHtml(label, ok) {
+      const cls = ok === true ? 'ok' : (ok === false ? 'err' : '');
+      return `<span class="pill ${cls}"><span class="svc-dot"></span>${label}</span>`;
+    }
+
+    let activeLogService = '';
+
+    async function loadServiceLogs(service) {
+      activeLogService = service;
+      const panel = document.getElementById('svc-log-panel');
+      const title = document.getElementById('svc-log-title');
+      const box = document.getElementById('svc-log-box');
+      title.textContent = `Logy: ${service}`;
+      box.textContent = 'Načítám logy…';
+      panel.hidden = false;
+      try {
+        const res = await fetch(`/api/service/logs?service=${encodeURIComponent(service)}&lines=60`);
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba načítání logů');
+        box.textContent = out.logs || '(prázdné)';
+        box.scrollTop = box.scrollHeight;
+      } catch (err) {
+        box.textContent = 'Chyba: ' + err.message;
+      }
+    }
+
+    async function controlService(service, action) {
+      try {
+        const res = await fetch('/api/service/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ service, action }),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba ovládání služby');
+        showBanner(out.message);
+        if (service === 'cdpcore-oled-web.service') {
+          setTimeout(loadDiagnostics, 1500);
+        } else {
+          loadDiagnostics();
+        }
+      } catch (err) { showBanner(err.message, true); }
+    }
+
+    async function loadDiagnostics() {
+      const box = document.getElementById('diag-content');
+      box.className = 'diag-section';
+      box.innerHTML = '<div class="diag-card"><span class="diag-label">Stav</span><span class="diag-value">Načítám…</span></div>';
+      try {
+        const res = await fetch('/api/diagnostics');
+        const d = await res.json();
+        const svcLabels = {
+          'cdpcore-oled.service': 'OLED Displej',
+          'cdpcore-oled-ir.service': 'IR Ovladač',
+          'cdpcore-oled-web.service': 'WebGUI',
+        };
+        const svcHtml = '<div class="svc-list">' + Object.entries(d.services || {})
+          .map(([name, st]) => {
+            const label = svcLabels[name] || name;
+            const badge = pillHtml(st, st === 'active' ? true : (st === 'unknown' ? null : false));
+            return `<div class="svc-row">`
+              + `<div class="svc-info"><span>${label}</span>${badge}</div>`
+              + `<div class="svc-actions">`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="start">Start</button>`
+              + `<button type="button" class="svc-btn danger" data-svc="${name}" data-act="stop">Stop</button>`
+              + `<button type="button" class="svc-btn" data-svc="${name}" data-act="restart">Restart</button>`
+              + `<button type="button" class="svc-btn primary" data-svc="${name}" data-act="logs">Logy</button>`
+              + `</div></div>`;
+          })
+          .join('') + '</div>';
+        const drive = d.cd_drive || {};
+        const driveHtml = pillHtml(`${drive.device || '/dev/sr0'}: ${drive.present ? 'připojena' : 'nenalezena'}`, !!drive.present);
+        const i2c = d.i2c || {};
+        const i2cText = i2c.freq_hz ? `i2c-${i2c.port} (${Math.round(i2c.freq_hz / 1000)} kHz)` : `i2c-${i2c.port ?? '?'} (výchozí / 100 kHz)`;
+        const devs = (d.input_devices || []).map(([path, name]) => `${name || path} (${path})`).join(', ') || 'žádné';
+        const tempText = (d.soc_temp_c !== null && d.soc_temp_c !== undefined) ? `${d.soc_temp_c} °C` : '—';
+        box.innerHTML = svcHtml + '<div class="diag-cards">'
+          + `<div class="diag-card"><span class="diag-label">Verze</span><span class="diag-value"><code>${d.git_version || '—'}</code></span></div>`
+          + `<div class="diag-card"><span class="diag-label">Teplota SoC</span><span class="diag-value">${tempText}</span></div>`
+          + `<div class="diag-card"><span class="diag-label">I2C sběrnice</span><span class="diag-value">${i2cText}</span></div>`
+          + `<div class="diag-card"><span class="diag-label">CD mechanika</span><span class="diag-value">${driveHtml}</span></div>`
+          + `<div class="diag-card wide"><span class="diag-label">IR vstupy</span><span class="diag-value">${devs}</span></div>`
+          + '</div>';
+        box.querySelectorAll('.svc-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const svc = btn.dataset.svc;
+            const act = btn.dataset.act;
+            if (act === 'logs') loadServiceLogs(svc);
+            else controlService(svc, act);
+          });
+        });
+      } catch (err) {
+        box.innerHTML = `<div class="diag-card"><span class="diag-label">Chyba</span><span class="diag-value">${err.message}</span></div>`;
+      }
+    }
+
+    document.getElementById('refresh-log-btn').addEventListener('click', () => {
+      if (activeLogService) loadServiceLogs(activeLogService);
+    });
+    document.getElementById('close-log-btn').addEventListener('click', () => {
+      document.getElementById('svc-log-panel').hidden = true;
+    });
+
+    document.getElementById('diagnostics-details').addEventListener('toggle', (e) => {
+      if (e.target.open) loadDiagnostics();
+    });
+    document.getElementById('refresh-diag-btn').addEventListener('click', loadDiagnostics);
+
     setInterval(refreshStatus, 2000);
     setInterval(() => {
       const img = document.getElementById('oled-preview');
@@ -840,6 +1106,102 @@ def _detect_boot_env() -> Path:
     )
 
 
+def _resolve_i2c_dt_path(port: int) -> str:
+    """Resolve the Linux device-tree node path for an I2C bus port."""
+    of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
+    if of_node.exists():
+        resolved = str(of_node.resolve())
+        dt_base = "/sys/firmware/devicetree/base"
+        if resolved.startswith(dt_base):
+            return resolved[len(dt_base):]
+    alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
+    if alias_file.is_file():
+        return alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+    return ""
+
+
+def collect_system_diagnostics(app_dir: Path, env_path: Path) -> dict[str, Any]:
+    """Collect service health, version, thermal, I2C, drive, and IR input diagnostics."""
+    services: dict[str, str] = {}
+    systemctl = shutil.which("systemctl")
+    for svc in MANAGED_SERVICES:
+        if not systemctl:
+            services[svc] = "unknown"
+            continue
+        try:
+            res = subprocess.run(
+                [systemctl, "is-active", svc],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            services[svc] = res.stdout.strip() or ("active" if res.returncode == 0 else "inactive")
+        except (OSError, subprocess.SubprocessError):
+            services[svc] = "unknown"
+
+    git_version = "unknown"
+    git_bin = shutil.which("git")
+    if git_bin and (app_dir / ".git").exists():
+        try:
+            branch = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+            commit = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--short", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+            git_version = f"{branch} @ {commit}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    soc_temp_c: float | None = None
+    temp_file = Path("/sys/class/thermal/thermal_zone0/temp")
+    if temp_file.is_file():
+        try:
+            soc_temp_c = round(int(temp_file.read_text(encoding="utf-8").strip()) / 1000.0, 1)
+        except (OSError, ValueError):
+            pass
+
+    cfg = read_env_dict(env_path)
+    try:
+        i2c_port = int(cfg.get("OLED_I2C_PORT", "1"))
+    except ValueError:
+        i2c_port = 1
+    freq_hz: int | None = None
+    dt_path = _resolve_i2c_dt_path(i2c_port)
+    if dt_path:
+        freq_file = Path("/proc/device-tree" + dt_path + "/clock-frequency")
+        if freq_file.is_file():
+            raw = freq_file.read_bytes()
+            if len(raw) == 4:
+                freq_hz = int.from_bytes(raw, "big")
+
+    cd_device = cfg.get("CD_DEVICE", "/dev/sr0")
+    active_ir = find_ir_device(cfg.get("IR_DEVICE", ""))
+    rc_events = {
+        f"/dev/input/{p.name}"
+        for p in Path("/sys/class/rc").glob("rc*/input*/event*")
+    }
+    ir_devices = [
+        (path, name)
+        for path, name in list_input_devices()
+        if path == active_ir
+        or path in rc_events
+        or any(hint in name.lower() for hint in IR_NAME_HINTS)
+    ]
+    return {
+        "services": services,
+        "git_version": git_version,
+        "soc_temp_c": soc_temp_c,
+        "i2c": {"port": i2c_port, "freq_hz": freq_hz},
+        "cd_drive": {"device": cd_device, "present": os.path.exists(cd_device)},
+        "input_devices": ir_devices,
+    }
+
+
 def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
     """Configure 400 kHz I2C Fast Mode in Armbian/DietPi/OrangePi or RPi boot config."""
     # 1. Raspberry Pi config.txt
@@ -867,17 +1229,7 @@ def apply_i2c_fast_mode(port: int, enabled: bool) -> str:
             raise RuntimeError(
                 "Chybí 'dtc' (device-tree-compiler). Nainstaluj ho přes: sudo apt install device-tree-compiler"
             )
-        dt_path = ""
-        of_node = Path(f"/sys/bus/i2c/devices/i2c-{port}/of_node")
-        if of_node.exists():
-            resolved = str(of_node.resolve())
-            dt_base = "/sys/firmware/devicetree/base"
-            if resolved.startswith(dt_base):
-                dt_path = resolved[len(dt_base):]
-        if not dt_path:
-            alias_file = Path(f"/proc/device-tree/aliases/i2c{port}")
-            if alias_file.is_file():
-                dt_path = alias_file.read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        dt_path = _resolve_i2c_dt_path(port)
         if dt_path:
             target_line = f'  fragment@0 {{\n    target-path = "{dt_path}";\n'
         else:
@@ -936,6 +1288,7 @@ class WebConfigServer:
         on_clear_cache: Callable[[], int] | None = None,
         on_upload_cover: Callable[[bytes], str] | None = None,
         get_preview_png: Callable[[], bytes] | None = None,
+        get_diagnostics: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.port = port
         self.env_path = env_path
@@ -947,6 +1300,7 @@ class WebConfigServer:
         self.on_clear_cache = on_clear_cache or (lambda: 0)
         self.on_upload_cover = on_upload_cover
         self.get_preview_png = get_preview_png
+        self.get_diagnostics = get_diagnostics or (lambda: collect_system_diagnostics(env_path.parent, env_path))
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -1002,6 +1356,38 @@ class WebConfigServer:
 
                 if self.path == "/api/status":
                     self._send_json(parent.get_status())
+                    return
+
+                if self.path == "/api/diagnostics":
+                    self._send_json(parent.get_diagnostics())
+                    return
+
+                if self.path.startswith("/api/service/logs"):
+                    qs = parse_qs(urlparse(self.path).query)
+                    svc = (qs.get("service") or [""])[0]
+                    if svc not in MANAGED_SERVICES:
+                        self._send_json({"error": "Neplatná služba."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        lines = max(10, min(200, int((qs.get("lines") or ["60"])[0])))
+                    except ValueError:
+                        lines = 60
+                    journalctl = shutil.which("journalctl")
+                    if not journalctl:
+                        self._send_json({"service": svc, "logs": "journalctl není dostupný."})
+                        return
+                    try:
+                        res = subprocess.run(
+                            [journalctl, "-u", svc, "-n", str(lines), "--no-pager"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                        )
+                        logs = res.stdout or res.stderr or "(žádné záznamy)"
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json({"service": svc, "logs": logs})
                     return
 
                 if self.path.startswith("/api/preview.png"):
@@ -1090,6 +1476,31 @@ class WebConfigServer:
                         "ok": True,
                         "message": f"Vlastní obal uložen ({filename}).",
                     })
+                    return
+
+                if self.path == "/api/service/control":
+                    svc = str(data.get("service") or "")
+                    action = str(data.get("action") or "")
+                    if svc not in MANAGED_SERVICES or action not in ("start", "stop", "restart"):
+                        self._send_json({"error": "Neplatná služba nebo akce."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    systemctl = shutil.which("systemctl")
+                    if not systemctl:
+                        self._send_json({"error": "systemctl není dostupný."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if svc == "cdpcore-oled-web.service":
+                        def _ctl_web() -> None:
+                            threading.Event().wait(0.25)
+                            subprocess.Popen([systemctl, action, svc])
+
+                        threading.Thread(target=_ctl_web, daemon=True).start()
+                    else:
+                        try:
+                            subprocess.run([systemctl, action, svc], check=True, capture_output=True, text=True, timeout=5)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            self._send_json({"error": f"Akce selhala: {exc}"}, HTTPStatus.BAD_REQUEST)
+                            return
+                    self._send_json({"ok": True, "message": f"Služba {svc}: akce '{action}' provedena."})
                     return
 
                 if self.path == "/api/service/restart":
