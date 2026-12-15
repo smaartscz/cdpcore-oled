@@ -62,6 +62,7 @@ CONNECT_ERROR_TIMEOUT_SEC = 20.0
 ORBIT_INTERVAL_SEC = 45.0
 ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
+DISC_WELCOME_SEC = 3.2
 
 # Linux CD-ROM ioctl constants (<linux/cdrom.h>)
 CDROM_DRIVE_STATUS = 0x5326
@@ -180,6 +181,15 @@ def draw_centered_text(
     tw = bbox[2] - bbox[0]
     x = x_center - tw // 2 - bbox[0]
     draw.text((x, y), text, font=font, fill=fill)
+
+
+def format_track_count_cs(count: int) -> str:
+    """Format Czech track count label (1 skladba, 2-4 skladby, 5+ skladeb)."""
+    if count == 1:
+        return "1 skladba"
+    if 2 <= count <= 4:
+        return f"{count} skladby"
+    return f"{count} skladeb"
 
 
 def format_mmss(seconds: float | int | None) -> str:
@@ -723,6 +733,9 @@ class OledDaemon:
         self.skip_anim_start = 0.0
         self.skip_anim_until = 0.0
         self.skip_anim_dir = 1
+        self._last_welcome_disc: tuple[Any, ...] | None = None
+        self.disc_welcome_start = 0.0
+        self.disc_welcome_until = 0.0
         self._last_preview_write = 0.0
         self._last_status_write = 0.0
         self._ipc_sock: socket.socket | None = None
@@ -1375,6 +1388,9 @@ class OledDaemon:
                 draw_centered_text(draw, line2, y0 + 39, self.font_10, cx)
             return
 
+        if mode in ("drive_disconnected", "non_audio", "tray_open"):
+            self._last_welcome_disc = None
+
         if mode == "drive_disconnected":
             draw_disconnected_drive_icon(draw, 22 + ox, y0 + 28)
             draw.text((46 + ox, y0 + 14), "Mechanika", font=self.font_11_bold, fill="white")
@@ -1416,6 +1432,7 @@ class OledDaemon:
             return
 
         if mode == "truly_empty":
+            self._last_welcome_disc = None
             if now - self.last_empty_move >= EMPTY_SAVER_INTERVAL_SEC:
                 self.last_empty_move = now
                 step = int(now // EMPTY_SAVER_INTERVAL_SEC)
@@ -1437,6 +1454,13 @@ class OledDaemon:
         c2_errors = int(self.status_data.get("c2_errors") or self.status_data.get("c2_frames") or 0)
         track_label = f"{int(track):02d}/{int(total):02d}" if total else f"{int(track):02d}"
 
+        disc_id = str(self.status_data.get("disc_id") or "")
+        welcome_key = (disc_id, album, artist, int(total or 0))
+        if (disc_id or album) and welcome_key != self._last_welcome_disc:
+            self._last_welcome_disc = welcome_key
+            self.disc_welcome_start = now
+            self.disc_welcome_until = now + DISC_WELCOME_SEC
+
         if mode == "paused":
             cx = WIDTH // 2 + ox
             pulse = int(round(2.0 * math.sin(now * 3.5)))
@@ -1453,7 +1477,6 @@ class OledDaemon:
             draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
             return
 
-        disc_id = str(self.status_data.get("disc_id") or "")
         cover_key = (disc_id, artist, album, total)
         cover_bmp = self.ensure_cover_for_album(cover_key, disc_id, artist, album, total)
 
@@ -1484,6 +1507,44 @@ class OledDaemon:
                 16,
                 cd_angle,
             )
+
+        if now < self.disc_welcome_until:
+            welcome_elapsed = now - self.disc_welcome_start
+            draw.text((rx, y0 + 1), "NOVÉ CD", font=self.font_10, fill="white")
+            if total:
+                cnt_label = format_track_count_cs(int(total))
+                cw, _ = text_size(draw, cnt_label, self.font_10)
+                draw.text((WIDTH - cw - 1, y0 + 1), cnt_label, font=self.font_10, fill="white")
+            draw_scrolling_text(
+                draw,
+                album or artist or "Audio CD",
+                rx,
+                y0 + 14,
+                max_w,
+                self.font_11_bold,
+                welcome_elapsed,
+                TITLE_SCROLL_SPEED,
+            )
+            if album and artist and artist != album:
+                draw_scrolling_text(
+                    draw,
+                    artist,
+                    rx,
+                    y0 + 30,
+                    max_w,
+                    self.font_10,
+                    welcome_elapsed,
+                    ARTIST_SCROLL_SPEED,
+                )
+            rem_ratio = max(0.0, min(1.0, (self.disc_welcome_until - now) / DISC_WELCOME_SEC))
+            bar_x0 = ox + 1
+            bar_x1 = WIDTH - 2
+            bar_y = y0 + 50
+            draw.rectangle((bar_x0, bar_y, bar_x1, bar_y + 2), outline="white", fill="black")
+            fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * rem_ratio))
+            if fill_x > bar_x0:
+                draw.rectangle((bar_x0, bar_y, fill_x, bar_y + 2), fill="white")
+            return
 
         # Right Row 1 (y0 + 1): state icon (or muted speaker) + track/total + elapsed (or PŘIPR.)
         buffering = bool(self.status_data.get("buffering", False))
