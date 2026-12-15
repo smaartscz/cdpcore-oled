@@ -296,136 +296,224 @@ HTML_PAGE = r"""<!doctype html>
     @media (max-width: 560px) {
       .keymap-row { grid-template-columns: 1fr; }
     }
+
+    .tabs {
+      display: flex;
+      gap: 0.5rem;
+      margin-block-end: 1.25rem;
+      border-bottom: 1px solid var(--border);
+      padding-block-end: 0.65rem;
+      flex-wrap: wrap;
+    }
+
+    .tab-btn {
+      min-height: 40px;
+      padding: 0.45rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+    }
+
+    .tab-btn[aria-selected="true"] {
+      background: var(--brand);
+      color: var(--brand-text);
+      border-color: transparent;
+    }
+
+    .overview-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 1.25rem;
+      align-items: start;
+    }
+
+    @media (max-width: 640px) {
+      .overview-grid { grid-template-columns: 1fr; }
+    }
+
+    .oled-frame {
+      border: 2px solid var(--border);
+      border-radius: 8px;
+      background: #000;
+      max-width: 100%;
+      height: auto;
+      image-rendering: pixelated;
+      display: block;
+    }
+
+    .status-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+    }
+
+    details.cover-upload {
+      margin-block-start: 1rem;
+      padding-block-start: 0.75rem;
+      border-top: 1px solid var(--border);
+    }
+
+    details.cover-upload summary {
+      cursor: pointer;
+      font-weight: 600;
+      padding-block: 0.25rem;
+    }
   </style>
 </head>
 <body>
   <main>
-    <h1>CDPcore OLED – Nastavení</h1>
-    <p class="subtitle">Konfigurace displeje, API, obalů alb a IR dálkového ovládání pro Orange Pi.</p>
+    <h1>CDPcore OLED</h1>
+    <p class="subtitle">Ovládání, živý náhled a konfigurace displeje a IR přijímače.</p>
 
     <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
 
-    <fieldset style="margin-block-end: 1.25rem;">
-      <legend>Živý stav &amp; Rychlé akce</legend>
-      <div class="field">
-        <img id="oled-preview" width="384" height="192" src="/api/preview.png" alt="Živý náhled OLED displeje" style="border: 2px solid var(--border); border-radius: 6px; background: #000; max-width: 100%; height: auto; image-rendering: pixelated; align-self: flex-start;">
-      </div>
-      <div class="field">
-        <div id="live-status" class="hint">Načítám stav…</div>
-        <div id="cache-status" class="hint">Cache obalů: —</div>
-      </div>
-      <div class="field">
-        <label for="cover-file">Vlastní obal pro aktuální CD (přepíše automatický)</label>
-        <div class="actions">
-          <input type="file" id="cover-file" accept="image/*" style="max-width: 320px;">
-          <button type="button" id="upload-cover-btn">Nahrát obal</button>
-        </div>
-      </div>
-      <div class="actions">
-        <button type="button" id="clear-cache-btn">Vymazat cache obalů</button>
-        <button type="button" id="restart-svc-btn">Restartovat OLED službu</button>
-        <button type="button" id="update-app-btn">Aktualizovat z GitHubu</button>
-      </div>
-    </fieldset>
+    <nav class="tabs" role="tablist" aria-label="Sekce nastavení">
+      <button type="button" class="tab-btn" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview">Přehled</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings">Nastavení</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-ir" aria-selected="false" aria-controls="panel-ir">IR ovladač</button>
+    </nav>
 
-    <form id="config-form" aria-labelledby="config-heading">
-      <h2 id="config-heading" hidden>Systémové nastavení</h2>
-
+    <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
       <fieldset>
-        <legend>Displej (SH1106 I2C)</legend>
-        <div class="row-2">
-          <div class="field">
-            <label for="OLED_I2C_PORT">I2C sběrnice</label>
-            <input type="text" id="OLED_I2C_PORT" name="OLED_I2C_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-            <span class="hint">Orange Pi / Armbian dle <code>i2cdetect</code> (např. 0 nebo 1).</span>
+        <legend>Živý displej &amp; Stav</legend>
+        <div class="overview-grid">
+          <img id="oled-preview" class="oled-frame" width="384" height="192" src="/api/preview.png" alt="Živý náhled OLED displeje">
+          <div class="status-stack">
+            <div id="live-status">Načítám stav…</div>
+            <div id="cache-status" class="hint">Cache obalů: —</div>
+            <div class="actions" style="margin-block-start: 0.4rem;">
+              <button type="button" id="clear-cache-btn">Vymazat cache</button>
+              <button type="button" id="restart-svc-btn">Restartovat</button>
+              <button type="button" id="update-app-btn">Aktualizovat</button>
+            </div>
           </div>
-          <div class="field">
-            <label for="OLED_I2C_ADDRESS">I2C adresa</label>
-            <input type="text" id="OLED_I2C_ADDRESS" name="OLED_I2C_ADDRESS" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-            <span class="hint">Výchozí <code>0x3C</code> nebo <code>0x3D</code>.</span>
+        </div>
+        <details class="cover-upload">
+          <summary>Nahrát vlastní obal pro aktuální CD</summary>
+          <div class="field" style="margin-block-start: 0.75rem;">
+            <label for="cover-file">Obrázek obalu (převede se na 36×36 1-bit)</label>
+            <div class="actions">
+              <input type="file" id="cover-file" accept="image/*" style="max-width: 320px;">
+              <button type="button" id="upload-cover-btn">Nahrát obal</button>
+            </div>
           </div>
-        </div>
-        <div class="field">
-          <label for="OLED_CONTRAST">Jas displeje: <strong id="contrast-val">70</strong> / 255</label>
-          <input type="range" id="OLED_CONTRAST" name="OLED_CONTRAST" min="1" max="255" value="70">
-        </div>
-        <div class="field">
-          <label for="OLED_PLAYBACK_DIM_SEC">Noční / provozní útlum při přehrávání (s)</label>
-          <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-          <span class="hint">Po kolika sekundách přehrávání jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
-        </div>
-        <div class="field-inline">
-          <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
-          <label for="OLED_I2C_FAST_MODE">I2C Fast Mode (400 kHz – rychlejší animace, vyžaduje restart)</label>
-        </div>
+        </details>
       </fieldset>
+    </section>
 
-      <fieldset>
-        <legend>CDPcore API, mechanika a obaly alb</legend>
-        <div class="field">
-          <label for="CDPCORE_API_URL">CDPcore Status URL</label>
-          <input type="url" id="CDPCORE_API_URL" name="CDPCORE_API_URL" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-        </div>
-        <div class="row-2">
-          <div class="field">
-            <label for="CD_DEVICE">CD mechanika</label>
-            <input type="text" id="CD_DEVICE" name="CD_DEVICE" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+    <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <form id="config-form" aria-labelledby="config-heading">
+        <h2 id="config-heading" hidden>Systémové nastavení</h2>
+
+        <fieldset>
+          <legend>Displej (SH1106 I2C)</legend>
+          <div class="row-2">
+            <div class="field">
+              <label for="OLED_I2C_PORT">I2C sběrnice</label>
+              <input type="text" id="OLED_I2C_PORT" name="OLED_I2C_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <span class="hint">Orange Pi / Armbian dle <code>i2cdetect</code> (např. 0, 1 nebo 2).</span>
+            </div>
+            <div class="field">
+              <label for="OLED_I2C_ADDRESS">I2C adresa</label>
+              <input type="text" id="OLED_I2C_ADDRESS" name="OLED_I2C_ADDRESS" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+              <span class="hint">Výchozí <code>0x3C</code> nebo <code>0x3D</code>.</span>
+            </div>
           </div>
           <div class="field">
-            <label for="OLED_WEB_PORT">Port WebGUI</label>
-            <input type="text" id="OLED_WEB_PORT" name="OLED_WEB_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            <label for="OLED_CONTRAST">Jas displeje: <strong id="contrast-val">70</strong> / 255</label>
+            <input type="range" id="OLED_CONTRAST" name="OLED_CONTRAST" min="1" max="255" value="70">
           </div>
-        </div>
-        <div class="field">
-          <label for="DISCOGS_TOKEN">Discogs Token (volitelné)</label>
-          <input type="password" id="DISCOGS_TOKEN" name="DISCOGS_TOKEN" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-          <span class="hint">Slouží jako záložní zdroj obalů alb (např. <em>Völkerball</em>).</span>
-        </div>
-      </fieldset>
-
-      <fieldset>
-        <legend>IR přijímač (Orange Pi)</legend>
-        <div class="field-inline">
-          <input type="checkbox" id="IR_ENABLED" name="IR_ENABLED" value="1">
-          <label for="IR_ENABLED">Povolit IR ovládání</label>
-        </div>
-        <div class="field">
-          <label for="IR_DEVICE">Vstupní zařízení (evdev)</label>
-          <select id="IR_DEVICE" name="IR_DEVICE">
-            <option value="">Automatická detekce (sunxi-ir / gpio_ir)</option>
-          </select>
-          <span class="hint">Seznam dostupných <code>/dev/input/event*</code> zařízení na Orange Pi.</span>
-        </div>
-      </fieldset>
-
-      <div class="actions">
-        <button type="submit" id="save-config-btn">Uložit nastavení</button>
-      </div>
-    </form>
-
-    <form id="keymap-form" style="margin-block-start: 1.5rem;" aria-labelledby="ir-heading">
-      <fieldset>
-        <legend id="ir-heading">Mapování tlačítek IR ovladače</legend>
-        <div class="ir-live">
-          <div>
-            <div class="hint">Poslední zachycený signál (stiskni tlačítko na ovladači):</div>
-            <div id="ir-last" class="ir-code">Čekám na signál…</div>
+          <div class="field">
+            <label for="OLED_PLAYBACK_DIM_SEC">Noční / provozní útlum při přehrávání (s)</label>
+            <input type="text" id="OLED_PLAYBACK_DIM_SEC" name="OLED_PLAYBACK_DIM_SEC" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            <span class="hint">Po kolika sekundách přehrávání jas klesne na ~55 % (<code>0</code> = vypnuto).</span>
           </div>
-          <button type="button" id="add-last-ir-btn" disabled>Přidat tento kód do mapy</button>
-        </div>
+          <div class="field-inline">
+            <input type="checkbox" id="OLED_I2C_FAST_MODE" name="OLED_I2C_FAST_MODE" value="1">
+            <label for="OLED_I2C_FAST_MODE">I2C Fast Mode (400 kHz – rychlejší animace, vyžaduje reboot)</label>
+          </div>
+        </fieldset>
 
-        <div id="keymap-list" class="keymap-list"></div>
+        <fieldset>
+          <legend>CDPcore API, mechanika a obaly alb</legend>
+          <div class="field">
+            <label for="CDPCORE_API_URL">CDPcore Status URL</label>
+            <input type="url" id="CDPCORE_API_URL" name="CDPCORE_API_URL" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="CD_DEVICE">CD mechanika</label>
+              <input type="text" id="CD_DEVICE" name="CD_DEVICE" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="OLED_WEB_PORT">Port WebGUI</label>
+              <input type="text" id="OLED_WEB_PORT" name="OLED_WEB_PORT" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+          </div>
+          <div class="field">
+            <label for="DISCOGS_TOKEN">Discogs Token (volitelné)</label>
+            <input type="password" id="DISCOGS_TOKEN" name="DISCOGS_TOKEN" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+            <span class="hint">Slouží jako záložní zdroj obalů alb (např. <em>Völkerball</em>).</span>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>IR přijímač (hardware)</legend>
+          <div class="field-inline">
+            <input type="checkbox" id="IR_ENABLED" name="IR_ENABLED" value="1">
+            <label for="IR_ENABLED">Povolit IR ovládání</label>
+          </div>
+          <div class="field">
+            <label for="IR_DEVICE">Vstupní zařízení (evdev)</label>
+            <select id="IR_DEVICE" name="IR_DEVICE">
+              <option value="">Automatická detekce (sunxi-ir / gpio_ir)</option>
+            </select>
+            <span class="hint">Seznam dostupných <code>/dev/input/event*</code> zařízení na Orange Pi.</span>
+          </div>
+        </fieldset>
 
         <div class="actions">
-          <button type="button" id="add-row-btn">+ Přidat řádek ručně</button>
-          <button type="submit" id="save-keymap-btn">Uložit mapování IR</button>
+          <button type="submit" id="save-config-btn">Uložit nastavení</button>
         </div>
-      </fieldset>
-    </form>
+      </form>
+    </section>
+
+    <section id="panel-ir" role="tabpanel" aria-labelledby="tab-ir" hidden>
+      <form id="keymap-form" aria-labelledby="ir-heading">
+        <fieldset>
+          <legend id="ir-heading">Mapování tlačítek IR ovladače</legend>
+          <div class="ir-live">
+            <div>
+              <div class="hint">Poslední zachycený signál (stiskni tlačítko na ovladači):</div>
+              <div id="ir-last" class="ir-code">Čekám na signál…</div>
+            </div>
+            <button type="button" id="add-last-ir-btn" disabled>Přidat do mapy</button>
+          </div>
+
+          <div id="keymap-list" class="keymap-list"></div>
+
+          <div class="actions">
+            <button type="button" id="add-row-btn">+ Přidat řádek ručně</button>
+            <button type="submit" id="save-keymap-btn">Uložit mapování IR</button>
+          </div>
+        </fieldset>
+      </form>
+    </section>
   </main>
 
   <script>
     const banner = document.getElementById('status-banner');
+    const tabBtns = document.querySelectorAll('.tab-btn');
+    for (const tab of tabBtns) {
+      tab.addEventListener('click', () => {
+        for (const t of tabBtns) {
+          const active = t === tab;
+          t.setAttribute('aria-selected', active ? 'true' : 'false');
+          document.getElementById(t.getAttribute('aria-controls')).hidden = !active;
+        }
+      });
+    }
     const configForm = document.getElementById('config-form');
     const contrastInput = document.getElementById('OLED_CONTRAST');
     const contrastVal = document.getElementById('contrast-val');
