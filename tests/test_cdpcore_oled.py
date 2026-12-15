@@ -202,6 +202,36 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             self.assertEqual(daemon.skip_anim_dir, 1)
             self.assertGreater(daemon.skip_anim_until, time.monotonic())
 
+    def test_night_schedule_window_and_contrast(self) -> None:
+        from datetime import datetime
+
+        # Overnight wrap 22:00 -> 07:00
+        self.assertTrue(cdp.is_in_night_window(datetime(2026, 1, 1, 23, 30), "22:00", "07:00"))
+        self.assertTrue(cdp.is_in_night_window(datetime(2026, 1, 1, 6, 59), "22:00", "07:00"))
+        self.assertFalse(cdp.is_in_night_window(datetime(2026, 1, 1, 12, 0), "22:00", "07:00"))
+        # Same-day window 13:00 -> 15:00
+        self.assertTrue(cdp.is_in_night_window(datetime(2026, 1, 1, 14, 0), "13:00", "15:00"))
+        self.assertFalse(cdp.is_in_night_window(datetime(2026, 1, 1, 15, 0), "13:00", "15:00"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(
+                Path(tmp),
+                self,
+                OLED_CONTRAST="80",
+                OLED_NIGHT_SCHEDULE_ENABLED="1",
+                OLED_NIGHT_START="22:00",
+                OLED_NIGHT_END="07:00",
+                OLED_NIGHT_CONTRAST="12",
+            )
+            daemon.api_ok = True
+            daemon.status_data = {"state": "playing", "track_number": 1}
+            with patch.object(cdp, "is_in_night_window", return_value=True):
+                daemon.update_idle_management(time.monotonic(), "playing")
+                self.assertEqual(daemon._target_contrast, 12)
+            with patch.object(cdp, "is_in_night_window", return_value=False):
+                daemon.update_idle_management(time.monotonic(), "playing")
+                self.assertEqual(daemon._target_contrast, 80)
+
     def test_drive_disconnected_detection_and_render(self) -> None:
         with patch.object(cdp, "fcntl", object()), patch("os.path.exists", return_value=False):
             self.assertEqual(cdp.check_physical_disc("/dev/sr0"), "disconnected")
