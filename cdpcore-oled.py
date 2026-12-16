@@ -787,6 +787,8 @@ class OledDaemon:
         self.last_disc_poll = 0.0
         self.physical_disc = "unknown"
         self.disc_inserting_until = 0.0
+        self._last_polled_api_state = "idle"
+        self._eject_grace_until = 0.0
 
         self.idle_since: float | None = None
         self.last_idle_signature: tuple[Any, ...] | None = None
@@ -1229,14 +1231,26 @@ class OledDaemon:
 
     def poll_physical_disc(self, now: float, state: str, has_error: bool) -> None:
         if has_error or state not in EMPTY_API_STATES:
+            self._last_polled_api_state = state
+            self._eject_grace_until = 0.0
             return
-        if now - self.last_disc_poll < DISC_POLL_INTERVAL_SEC:
+        just_unloaded = self._last_polled_api_state in (ACTIVE_PLAYER_STATES | LOADING_STATES)
+        self._last_polled_api_state = state
+        if just_unloaded:
+            self._eject_grace_until = now + 4.0
+            self.disc_inserting_until = 0.0
+            self.physical_disc = "unknown"
+        poll_interval = 0.25 if now < self._eject_grace_until else DISC_POLL_INTERVAL_SEC
+        if not just_unloaded and (now - self.last_disc_poll < poll_interval):
             return
         self.last_disc_poll = now
         prev = self.physical_disc
         new_status = check_physical_disc(self.cd_device)
-        if (prev == "tray_open" and new_status in ("not_ready", "empty")) or (
-            prev in ("empty", "unknown") and new_status == "not_ready"
+        if new_status in ("tray_open", "empty", "disconnected", "non_audio"):
+            self._eject_grace_until = 0.0
+        if now >= self._eject_grace_until and (
+            (prev == "tray_open" and new_status in ("not_ready", "empty"))
+            or (prev in ("empty", "unknown") and new_status == "not_ready")
         ):
             self.disc_inserting_until = now + DISC_INSERT_ANIM_SEC
         self.physical_disc = new_status
@@ -1268,7 +1282,7 @@ class OledDaemon:
                 return "non_audio"
             if self.physical_disc == "tray_open":
                 return "tray_open"
-            if self.physical_disc in ("not_ready", "audio"):
+            if self.physical_disc in ("not_ready", "audio") and time.monotonic() >= self._eject_grace_until:
                 return "loading"
             if time.monotonic() < self.disc_inserting_until:
                 return "inserting"
