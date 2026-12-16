@@ -1272,12 +1272,16 @@ class OledDaemon:
                 return "loading"
             if time.monotonic() < self.disc_inserting_until:
                 return "inserting"
+            if bool(self.status_data.get("loading", False)):
+                return "loading"
             return "truly_empty"
 
         if raw_state in LOADING_STATES:
             return "loading"
         if raw_state == "open":
             return "tray_open"
+        if bool(self.status_data.get("loading", False)) and raw_state not in ("playing", "paused"):
+            return "loading"
         if raw_state in ACTIVE_PLAYER_STATES:
             return raw_state
         return "truly_empty"
