@@ -349,6 +349,31 @@ class TestDaemonStateAndDisplay(unittest.TestCase):
             daemon.physical_disc = "audio"
             self.assertEqual(daemon.resolve_screen_mode(), "loading")
 
+    def test_loading_flag_shows_loading_until_metadata_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon, _dev, _bus = make_daemon(Path(tmp), self)
+            daemon.api_ok = True
+            daemon.physical_disc = "audio"
+
+            # Backend reports state="loaded" with loading=True while reading TOC/metadata
+            daemon.status_data = {"state": "loaded", "loading": True, "album": None, "artist": None}
+            self.assertEqual(daemon.resolve_screen_mode(), "loading")
+
+            # Once loading=False, active loaded screen takes over
+            daemon.status_data = {"state": "loaded", "loading": False, "album": "Reverence", "artist": "Parkway Drive"}
+            self.assertEqual(daemon.resolve_screen_mode(), "loaded")
+
+            # Playing stays playing even if loading flag lingers
+            daemon.status_data = {"state": "playing", "loading": True}
+            self.assertEqual(daemon.resolve_screen_mode(), "playing")
+
+            # Idle with loading=True and empty drive still shows loading, unless tray is open
+            daemon.physical_disc = "empty"
+            daemon.status_data = {"state": "idle", "loading": True}
+            self.assertEqual(daemon.resolve_screen_mode(), "loading")
+            daemon.physical_disc = "tray_open"
+            self.assertEqual(daemon.resolve_screen_mode(), "tray_open")
+
     def test_adaptive_frame_interval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             daemon, _dev, _bus = make_daemon(Path(tmp), self)
