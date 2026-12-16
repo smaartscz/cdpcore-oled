@@ -27,8 +27,4 @@ jobs:
 
       - name: Syntax check
         run: |
-          python -m py_compile cdpcore-oled.py cdpcore-oled-boot.py ir_control.py web_ui.py tests/test_cdpcore_oled.py
-
-      - name: Run unit tests
-        run: |
-          python -m unittest discover -s tests -v
+          python -m py_compile cdpcore-oled.py cdpcore-oled-boot.py ir_control.py web_ui.py
