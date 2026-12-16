@@ -46,19 +46,24 @@ Neblokující UDP datagramy pro okamžitou reakci OLED displeje bez čekání na
 | `{"event": "ir_action", "action": "volume_up"\|"volume_down"\|"mute", ...}` | `ir_control.py` | Okamžitě zobrazí 3s overlay hlasitosti / ztlumení. |
 | `{"event": "reload_config"}` | `web_ui.py` | Znovu načte `.env` (`override=True`) a aplikuje jas, noční útlum, API URL i Discogs token. |
 | `{"event": "reload_cover"}` | `web_ui.py` | Vymaže paměťovou cache obalu (po nahrání vlastního obalu nebo promazání `cover_cache/`). |
-| `{"event": "display_test"}` | `web_ui.py` | Spustí 3s diagnostický test OLED panelu (bílý vzor, mřížka, rámeček). |
+| `{"event": "display_test", "screen": "...", "duration": 4.0}` | `web_ui.py` | Spustí 4s testovací/demo obrazovku na OLED panelu (testovací vzor nebo libovolný ze 14 stavů z `DEMO_SCREENS`). |
 
 ---
 
 ## 3. OLED displej (`cdpcore-oled.py`)
 
-### Komunikace a výkon I2C
-- **Smyčka vykreslování:** `~30 Hz` (`LOOP_SLEEP_SEC = 0.033 s`).
-- **Asynchronní HTTP:** `poll_api()` (`0.2 s` interval, `timeout=1.2 s`) běží v samostatném vlákně, aby hlavní vykreslovací smyčka nikdy nečekala na síť.
-- **Dirty-page dávkování (`_flush_dirty_pages()`):**
-  - Před bitovým přepočtem porovná 128B surových řádkových dat každé z 8 stránek s předchozím snímkem (`_last_pages`).
-  - Odešle pouze změněné stránky v jednom `smbus2.i2c_msg` (`bus.i2c_rdwr(*msgs)`) volání (max 16 zpráv, výrazně pod jaderným limitem `42`).
-- **I2C Fast Mode (`400 kHz`):** přepínač `OLED_I2C_FAST_MODE=1` v `.env` / WebGUI vygeneruje přes `dtc` Device Tree overlay `/boot/overlay-user/i2c<port>-fastmode.dtbo` s `target-path` zjištěným ze `/sys/bus/i2c/devices/i2c-<port>/of_node` (funguje i na DietPi/Armbian/Orange Pi, kde se číslování sběrnic liší od DT aliasů).
+### Jak funguje vykreslování displeje a komunikace I2C
+1. **Zdrojový 1-bitový snímek (Pillow):** Každý snímek se kreslí v paměti do černobílého plátna `Image.new("1", (128, 64), 0)` pomocí knihovny Pillow (`ImageDraw`), s předkreslenými bitmapami fontů (`_TEXT_BMP_CACHE`) a rolujících textů (`_SCROLL_CACHE`).
+2. **Rozdělení SH1106 do 8 stránek:** Řadič SH1106 má paměť organizovanou jako **8 vodorovných pruhů (stránek) po 8 pixelech výšky × 128 sloupců** (`8 × 128 B = 1024 B`). Jeden bajt představuje 8 pixelů pod sebou v jednom sloupci (LSB nahoře).
+3. **Dirty-page dávkování (`_flush_dirty_pages()`):**
+   - Z 1-bitového obrázku se vyčtou surová řádková data (`img.tobytes()`).
+   - Každá z 8 stránek (128 B řádků) se porovná s předchozím snímkem (`_last_pages`). Pokud se stránka nezměnila, úplně se přeskočí (ušetří bitovou transpozici i I2C přenos).
+   - Změněné stránky se převedou přes předpočítanou tabulku (`_ROW_MASK_LUT`, 8× rychlejší než čistý Python bit-shifting) do sloupcového formátu SH1106 a odešlou se v jednom `smbus2.i2c_msg` (`bus.i2c_rdwr(*msgs)`) volání (max 16 zpráv, výrazně pod jaderným limitem `42`).
+4. **Adaptivní frekvence smyčky (`_target_frame_interval()`):**
+   - V režimu `quality` běží animace a plynulý scroll na `~30 Hz` (`LOOP_SLEEP_SEC = 0.033 s`), v režimu `performance` na `20 Hz` (`0.050 s` s 1px krokem scrollu).
+   - Pokud se zrovna nic nehýbe (statický text bez scrollu, pauza neprobíhá, žádné překryvy), interval klesne na `4–5 Hz` (`0.200–0.250 s`), čímž výrazně klesá zátěž CPU.
+5. **Asynchronní HTTP polling & náhled:** `poll_api()` (`0.2 s` interval, `timeout=1.2 s`) běží v samostatném vlákně, aby vykreslovací smyčka nikdy nečekala na síť. Pro WebGUI se výsledný snímek max 1× za `0.4 s` zvětší `3×` metodou `NEAREST` a atomicky uloží do `/run/cdpcore-oled/preview.png`.
+6. **I2C Fast Mode (`400 kHz`):** přepínač `OLED_I2C_FAST_MODE=1` v `.env` / WebGUI vygeneruje přes `dtc` Device Tree overlay `/boot/overlay-user/i2c<port>-fastmode.dtbo` s `target-path` zjištěným ze `/sys/bus/i2c/devices/i2c-<port>/of_node` (funguje i na DietPi/Armbian/Orange Pi, kde se číslování sběrnic liší od DT aliasů).
 
 ### Priorita obrazovek a překryvů
 1. **Shutdown (`SIGTERM` / `SIGINT` / `error == "powering_off"`):** 3fázová CRT animace ze zaobleného rámečku `(8, 9, 120, 55)` s textem `Vypínám...`, následně `device.clear()` + `device.hide()`.
@@ -73,7 +78,7 @@ Neblokující UDP datagramy pro okamžitou reakci OLED displeje bez čekání na
    - `drive_disconnected`: přeškrtnutá ikona optické mechaniky + `Mechanika odpojena` (pokud `/dev/sr0` neexistuje nebo vrátí `ENOENT`/`ENODEV`/`ENXIO`).
    - `non_audio`: `NEPODPOROVÁNO` / `DVD / Datový disk` (detekováno přes `/dev/sr0` `ioctl`).
    - `inserting`: animované CD zajíždějící do štěrbiny mechaniky + `Vkládám...` při zavření dvířek (`tray_open` → `empty`, `DISC_INSERT_ANIM_SEC = 3.0 s`).
-   - `loading`: rotující silueta CD (`9 rad/s`) + `Načítám...` (pro `not_ready`, `audio` před načtením TOC a `LOADING_STATES`).
+   - `loading`: rotující silueta CD (`9 rad/s`) + `Načítám...` (pro `not_ready`, `audio` před načtením TOC, `LOADING_STATES` i boolean `loading: true` z `/status`; při přechodu z aktivního disku do `idle` po `Eject` je `loading` potlačen ochranným oknem až do detekce `tray_open`, aby při vysouvání neproblikl).
    - `tray_open`: ikona vysunutí (`▲`) + `OTEVŘENÁ MECHANIKA`.
    - `truly_empty`: spořič s ikonou prázdného CD + `Žádné CD` měnící pozici každých `20 s`.
    - `paused`: celoobrazovková animovaná ikona pauzy + `POZASTAVENO`.
@@ -108,13 +113,15 @@ Neblokující UDP datagramy pro okamžitou reakci OLED displeje bez čekání na
 
 ## 5. WebGUI a HTTP API (`web_ui.py`)
 
+Podrobný průvodce fungováním všech 6 záložek, komunikací se službami i přehledem endpointů najdete v samostatném dokumentu [WEBGUI.md](WEBGUI.md).
+
 | Metoda & Cesta | Popis |
 | :--- | :--- |
-| `GET /` | 5záložkové WebGUI (*Přehled*, *Nastavení*, *Funkce*, *Diagnostika*, *IR ovladač*) se světlým/tmavým režimem dle systému. |
+| `GET /` | 6záložkové WebGUI (*Přehled*, *Nastavení*, *Funkce*, *Diagnostika*, *IR ovladač*, *Aktualizace*) se světlým/tmavým režimem dle systému. |
 | `GET /api/status` | Živý stav z `/run/cdpcore-oled/status.json` + statistiky `cover_cache/`. |
-| `GET /api/diagnostics` | Stav 3 systemd služeb, git verze, teplota SoC, frekvence I2C sběrnice, stav `/dev/sr0` a detekovaná RC/IR zařízení. |
+| `GET /api/diagnostics` | Stav systemd služeb, git verze, teplota SoC, frekvence I2C sběrnice, stav `/dev/sr0` a detekovaná RC/IR zařízení. |
 | `GET /api/diagnostics/report` | Stažení kompletního textového diagnostického reportu (stav, maskovaný `.env`, posledních 200 řádků logů služeb). |
-| `POST /api/display/test` | Spuštění 3s testovacího vzoru na OLED displeji přes UDP IPC (`display_test`). |
+| `POST /api/display/test` | Spuštění 4s testovací/demo obrazovky na OLED displeji přes UDP IPC (`display_test`). |
 | `GET /api/git/branches` | Seznam dostupných git větví pro výběr aktualizace ve WebGUI. |
 | `GET /api/service/logs` | Posledních 10–200 řádků z `journalctl` pro vybranou povolenou službu (`MANAGED_SERVICES`). |
 | `POST /api/service/control` | Ovládání (`start` / `stop` / `restart`) vybrané povolené služby (`MANAGED_SERVICES`). |
@@ -133,7 +140,6 @@ Neblokující UDP datagramy pro okamžitou reakci OLED displeje bez čekání na
 
 ---
 
-## 6. Testy a CI (`.github/workflows/ci.yml`)
+## 6. CI (`.github/workflows/ci.yml`)
 
-- Testovací sada `tests/test_cdpcore_oled.py` (19 testů v `unittest` s mockovaným I2C/SH1106) ověřuje normalizaci textu, prahování obalů, 20s timeout API, detekci odpojené mechaniky, animaci vkládání disku, uvítací kartu CD, přepínání režimu času, plánovač nočního režimu, auto-sleep, adaptivní FPS (`Quality`/`Performance`), IR standby, noční útlum, dirty-page I2C dávkování, LRU cache obalů, IR debouncing i HTTP endpointy WebGUI (včetně zálohy, diagnostiky, reportu, větví, logů, testu displeje a URL obalu).
-- GitHub Actions workflow `.github/workflows/ci.yml` spouští `py_compile` a `unittest` při každém `push` a `pull_request` na `main`.
+- GitHub Actions workflow `.github/workflows/ci.yml` spouští při každém `push` a `pull_request` na `main` kontrolu syntaxe (`python -m py_compile`) pro `cdpcore-oled.py`, `cdpcore-oled-boot.py`, `ir_control.py` a `web_ui.py`.

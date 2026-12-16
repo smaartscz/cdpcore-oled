@@ -7,7 +7,7 @@ Projekt je rozdělený do tří samostatných `systemd` služeb (plus jednorázo
 - **`cdpcore-oled-web.service` (`web_ui.py`)** – WebGUI nastavení, živý náhled displeje a učení IR ovladače na portu `8090`.
 - **`cdpcore-oled-boot.service` (`cdpcore-oled-boot.py`)** – bootovací splash screen.
 
-Služby spolu komunikují přes RAM adresář `/run/cdpcore-oled/` a lokální UDP IPC (`127.0.0.1:8091`, modul `runtime_ipc.py`). Podrobný technický popis architektury, API endpointů, ochrany displeje a IPC najdete v [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Služby spolu komunikují přes RAM adresář `/run/cdpcore-oled/` a lokální UDP IPC (`127.0.0.1:8091`, modul `runtime_ipc.py`). Podrobný technický popis architektury a vykreslování najdete v [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), detailní popis WebGUI v [docs/WEBGUI.md](docs/WEBGUI.md).
 
 ---
 
@@ -50,12 +50,13 @@ Instalační skript nainstaluje systémové závislosti (`fonts-dejavu-core`, `p
 
 ## 3. WebGUI nastavení (`:8090`)
 
-Služba `cdpcore-oled-web.service` spouští WebGUI na portu `8090` (`http://<IP-zarizeni>:8090`) rozdělené do pěti záložek:
-- **Přehled:** živý 3× zvětšený `128×64` náhled OLED displeje, aktuální stav přehrávače (včetně upozornění na odpojenou mechaniku), velikost `cover_cache/` (max 200 obalů, LRU), nahrání vlastního obalu ze souboru nebo URL / smazání obalu aktuálního CD, vymazání cache, restart služeb a aktualizace z GitHubu s výběrem větve.
+Služba `cdpcore-oled-web.service` spouští WebGUI na portu `8090` (`http://<IP-zarizeni>:8090`) rozdělené do šesti záložek (podrobně popsáno v [docs/WEBGUI.md](docs/WEBGUI.md)):
+- **Přehled:** živý 3× zvětšený `128×64` náhled OLED displeje, aktuální stav přehrávače (včetně upozornění na odpojenou mechaniku), velikost `cover_cache/` (max 200 obalů, LRU), nahrání vlastního obalu ze souboru nebo URL / smazání obalu aktuálního CD, vymazání cache a restart služeb.
 - **Nastavení:** základní systémová a hardwarová `.env` konfigurace (I2C sběrnice/adresa, jas displeje, `400 kHz` I2C Fast Mode, API URL, mechanika, port WebGUI, výběr IR zařízení).
 - **Funkce:** volitelné QoL funkce (útlum při přehrávání, auto-sleep při nečinnosti, délka uvítací karty CD, režim zobrazení času, režim vykreslování `Quality` / `Performance`, plánovač nočního režimu, `DISCOGS_TOKEN`) a **Záloha & obnova konfigurace** (`.env` + `ir_keymap.json` jako JSON).
-- **Diagnostika:** stav systemd služeb s akcemi **Start / Stop / Restart / Logy**, tlačítko **Test displeje** (3s testovací vzor), **Stáhnout report** (`.txt` se stavem a logy), aktivní git verze, teplota SoC, rychlost I2C sběrnice, stav CD mechaniky a detekované IR vstupy.
+- **Diagnostika:** stav systemd služeb s akcemi **Start / Stop / Restart / Logy**, **Tester displeje** (výběr ze 14 obrazovek včetně testovacího vzoru na 4 s), **Stáhnout report** (`.txt` se stavem a logy), aktivní git verze, teplota SoC, rychlost I2C sběrnice, stav CD mechaniky a detekované IR vstupy.
 - **IR ovladač:** živé zachytávání stisknutých tlačítek a správa mapování (`ir_keymap.json`).
+- **Aktualizace:** výběr větve z GitHubu a spuštění aktualizace aplikace jedním kliknutím.
 
 ---
 
