@@ -72,6 +72,8 @@ DEMO_SCREENS = (
     ("playing", "Přehrávání"),
     ("welcome", "Uvítací karta CD"),
     ("paused", "Pauza"),
+    ("skip_next", "Další skladba (Skip)"),
+    ("skip_prev", "Předchozí skladba (Back)"),
     ("inserting", "Vkládání disku"),
     ("loading", "Načítám CD"),
     ("tray_open", "Otevřená mechanika"),
@@ -768,6 +770,8 @@ HTML_PAGE = r"""<!doctype html>
             <option value="playing">Přehrávání</option>
             <option value="welcome">Uvítací karta CD</option>
             <option value="paused">Pauza</option>
+            <option value="skip_next">Další skladba (Skip)</option>
+            <option value="skip_prev">Předchozí skladba (Back)</option>
             <option value="inserting">Vkládání disku</option>
             <option value="loading">Načítám CD</option>
             <option value="tray_open">Otevřená mechanika</option>

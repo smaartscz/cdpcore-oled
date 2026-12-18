@@ -449,6 +449,51 @@ def draw_empty_cd_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     draw.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), outline="white", fill="black")
 
 
+def draw_big_volume_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, volume: int, muted: bool) -> None:
+    """Draw a large BIG MODE speaker icon with 1-3 sound waves or mute X."""
+    x0 = cx - 22
+    draw.rectangle((x0, cy - 8, x0 + 8, cy + 8), fill="white")
+    draw.polygon(
+        [(x0 + 8, cy - 8), (x0 + 21, cy - 17), (x0 + 21, cy + 17), (x0 + 8, cy + 8)],
+        fill="white",
+    )
+    if muted:
+        draw.line((x0 + 27, cy - 8, x0 + 43, cy + 8), fill="white", width=3)
+        draw.line((x0 + 27, cy + 8, x0 + 43, cy - 8), fill="white", width=3)
+    else:
+        waves = 0 if volume <= 0 else (1 if volume <= 33 else (2 if volume <= 66 else 3))
+        arc_cx = x0 + 19
+        for idx, r in enumerate((9, 16, 23), start=1):
+            if waves >= idx:
+                draw.arc((arc_cx - r, cy - r, arc_cx + r, cy + r), start=-48, end=48, fill="white", width=3)
+
+
+def draw_big_skip_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, direction: int) -> None:
+    """Draw a large BIG MODE skip-next (direction=1) or skip-prev (direction=-1) icon."""
+    if direction >= 0:
+        draw.polygon([(cx - 22, cy - 13), (cx - 22, cy + 13), (cx - 5, cy)], fill="white")
+        draw.polygon([(cx - 4, cy - 13), (cx - 4, cy + 13), (cx + 13, cy)], fill="white")
+        draw.rectangle((cx + 16, cy - 13, cx + 21, cy + 13), fill="white")
+    else:
+        draw.rectangle((cx - 21, cy - 13, cx - 16, cy + 13), fill="white")
+        draw.polygon([(cx - 13, cy), (cx + 4, cy - 13), (cx + 4, cy + 13)], fill="white")
+        draw.polygon([(cx + 5, cy), (cx + 22, cy - 13), (cx + 22, cy + 13)], fill="white")
+
+
+def draw_big_eject_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a large BIG MODE eject / open-tray icon."""
+    draw.polygon([(cx, cy - 15), (cx - 18, cy + 4), (cx + 18, cy + 4)], fill="white")
+    draw.rectangle((cx - 18, cy + 9, cx + 18, cy + 15), fill="white")
+
+
+def draw_big_no_cd_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a large BIG MODE crossed-out CD icon."""
+    draw.ellipse((cx - 18, cy - 18, cx + 18, cy + 18), outline="white", width=2, fill="black")
+    draw.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), outline="white", width=2, fill="black")
+    draw.line((cx - 20, cy + 20, cx + 20, cy - 20), fill="black", width=6)
+    draw.line((cx - 19, cy + 19, cx + 19, cy - 19), fill="white", width=3)
+
+
 def draw_warning_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     """Draw an 18x15 warning triangle with exclamation mark."""
     draw.polygon([(cx, cy - 7), (cx - 9, cy + 7), (cx + 9, cy + 7)], outline="white", fill="black")
@@ -966,6 +1011,13 @@ class OledDaemon:
                     self.demo_screen_until = now_ts + dur
                     self.disc_welcome_start = now_ts
                     self.disc_welcome_until = now_ts + dur
+                elif screen in ("skip_next", "skip_prev"):
+                    self.display_test_until = 0.0
+                    self.demo_screen_mode = "playing"
+                    self.demo_screen_until = now_ts + dur
+                    self.skip_anim_dir = 1 if screen == "skip_next" else -1
+                    self.skip_anim_start = now_ts
+                    self.skip_anim_until = now_ts + dur
                 else:
                     self.display_test_until = 0.0
                     self.demo_screen_mode = screen
@@ -1609,9 +1661,14 @@ class OledDaemon:
                 draw_centered_text(draw, "OK", 26, self.font_11_bold, WIDTH // 2)
             return
 
+        is_big = self.display_mode == "big"
+
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
             muted = bool(self.last_muted)
+            if is_big:
+                draw_big_volume_icon(draw, WIDTH // 2 + ox, y0 + 28, vol, muted)
+                return
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
                 radius=4,
@@ -1647,6 +1704,9 @@ class OledDaemon:
             # Ease-out glide across the center
             eased = 1.0 - (1.0 - p) * (1.0 - p)
             slide_px = int(round((-18 + 36 * eased) * self.skip_anim_dir))
+            if is_big:
+                draw_big_skip_icon(draw, WIDTH // 2 + ox + slide_px, y0 + 28, self.skip_anim_dir)
+                return
             skip_label = "DALŠÍ SKLADBA" if self.skip_anim_dir >= 0 else "PŘEDCHOZÍ"
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
@@ -1684,13 +1744,10 @@ class OledDaemon:
             draw_centered_text(draw, rep_label, y0 + 40, self.font_10, cx)
             return
 
-        is_big = self.display_mode == "big"
-
         if mode == "connecting":
             cx = WIDTH // 2 + ox
             if is_big:
-                draw_centered_text(draw, "PŘIPOJOVÁNÍ", y0 + 10, self.font_14_bold, cx)
-                draw_centered_text(draw, self.api_host_port, y0 + 34, self.font_10, cx)
+                draw_centered_text(draw, "SPOJOVÁNÍ", y0 + 19, self.font_16_bold, cx)
                 return
             phase = int(now * 3) % 4
             draw.rounded_rectangle(
@@ -1707,8 +1764,7 @@ class OledDaemon:
         if mode == "api_timeout":
             cx = WIDTH // 2 + ox
             if is_big:
-                draw_centered_text(draw, "BEZ SPOJENÍ", y0 + 10, self.font_14_bold, cx)
-                draw_centered_text(draw, self.api_host_port, y0 + 34, self.font_10, cx)
+                draw_centered_text(draw, "BEZ SPOJENÍ", y0 + 19, self.font_16_bold, cx)
                 return
             draw.rounded_rectangle(
                 (2 + ox, y0 + 2, WIDTH - 3, y0 + 54),
@@ -1807,8 +1863,7 @@ class OledDaemon:
         if mode == "tray_open":
             cx = WIDTH // 2 + ox
             if is_big:
-                draw_eject_icon(draw, cx, y0 + 14)
-                draw_centered_text(draw, "OTEVŘENO", y0 + 31, self.font_16_bold, cx)
+                draw_big_eject_icon(draw, cx, y0 + 28)
                 return
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
@@ -1827,13 +1882,13 @@ class OledDaemon:
                 self.last_empty_move = now
                 step = int(now // EMPTY_SAVER_INTERVAL_SEC)
                 if is_big:
-                    positions = [(8, 12), (16, 24), (8, 32), (18, 16)]
+                    positions = [(64, 28), (48, 26), (80, 30), (56, 32)]
                 else:
                     positions = [(8, 8), (22, 14), (10, 28), (24, 34), (12, 20)]
                 self.empty_saver_pos = positions[step % len(positions)]
             ex, ey = self.empty_saver_pos
             if is_big:
-                draw.text((ex, Y_OFF + ey), "ŽÁDNÉ CD", font=self.font_16_bold, fill="white")
+                draw_big_no_cd_icon(draw, ex, Y_OFF + ey)
                 return
             draw_empty_cd_icon(draw, ex + 9, Y_OFF + ey + 9)
             draw.text((ex + 22, Y_OFF + ey + 1), "Žádné CD", font=self.font_15, fill="white")
