@@ -19,6 +19,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+import urllib.request
+from urllib.parse import urlparse, urlunparse
 
 from runtime_ipc import get_runtime_dir, read_json_safe
 
@@ -493,37 +495,119 @@ class SimulatorState:
                 self.error_message = str(data["error_message"]) if data["error_message"] else None
 
 
+def _get_configured_api_base(repo_dir: Path) -> str:
+    """Return configured CDPCORE_API_URL base (scheme://netloc) from .env."""
+    raw_url = f"http://127.0.0.1:{API_PORT}/status"
+    env_file = repo_dir / ".env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("CDPCORE_API_URL="):
+                    val = s.partition("=")[2].strip().strip('"').strip("'")
+                    if val:
+                        raw_url = val
+                        break
+        except OSError:
+            pass
+    parsed = urlparse(raw_url)
+    if not parsed.scheme or not parsed.netloc:
+        return f"http://127.0.0.1:{API_PORT}"
+    return urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
+
+
+def _is_local_mock_api(api_base: str) -> bool:
+    parsed = urlparse(api_base)
+    return parsed.hostname in ("127.0.0.1", "localhost") and (parsed.port or 80) == API_PORT
+
+
 def send_ipc_ir(action: str, sim: SimulatorState) -> None:
-    """Send UDP IPC ir_action event to cdpcore-oled.py."""
+    """Send UDP IPC ir_action event to cdpcore-oled.py and forward API calls when remote."""
     payload: dict[str, Any] = {"event": "ir_action", "action": action}
-    with sim.lock:
-        if action in ("volume_up", "volume_down"):
-            delta = 5 if action == "volume_up" else -5
-            sim.volume = max(0, min(100, sim.volume + delta))
-            payload["volume"] = sim.volume
+    repo_dir = Path(__file__).resolve().parent
+    api_base = _get_configured_api_base(repo_dir)
+    backend_actions = {
+        "next", "prev", "volume_up", "volume_down", "mute",
+        "repeat_disc", "repeat_track", "play_pause", "play", "pause", "stop", "eject",
+    }
+
+    if not _is_local_mock_api(api_base) and action in backend_actions:
+        status: dict[str, Any] = {}
+        try:
+            with urllib.request.urlopen(f"{api_base}/status", timeout=2.0) as resp:
+                status = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            status = read_json_safe(get_runtime_dir(repo_dir) / "status.json")
+
+        endpoint = action
+        body: dict[str, Any] | None = None
+        if action == "play_pause":
+            endpoint = "pause" if str(status.get("state") or "").lower() == "playing" else "play"
+        elif action in ("volume_up", "volume_down"):
+            cur = status.get("volume")
+            cur_vol = int(round(float(cur))) if cur is not None else 50
+            new_vol = max(0, min(100, cur_vol + (5 if action == "volume_up" else -5)))
+            endpoint = "volume"
+            body = {"volume": new_vol}
+            payload["volume"] = new_vol
         elif action == "mute":
-            sim.muted = not sim.muted
-            payload["muted"] = sim.muted
-        elif action == "next":
-            tracks = sim._current_album()["tracks"]
-            sim.track_idx = (sim.track_idx + 1) % len(tracks)
-            sim.elapsed = 0
-        elif action == "prev":
-            tracks = sim._current_album()["tracks"]
-            sim.track_idx = (sim.track_idx - 1) % len(tracks)
-            sim.elapsed = 0
+            payload["muted"] = not bool(status.get("muted", False))
         elif action in ("repeat_disc", "repeat_track"):
             cycle = ("off", "all", "once")
             if action == "repeat_disc":
-                cur = sim.repeat_disc if sim.repeat_disc in cycle else "off"
-                sim.repeat_disc = cycle[(cycle.index(cur) + 1) % len(cycle)]
-                sim.repeat_track = "off"
+                cur = str(status.get("repeat_disc") or "off").lower()
+                next_disc = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else "all"
+                next_track = "off"
             else:
-                cur = sim.repeat_track if sim.repeat_track in cycle else "off"
-                sim.repeat_track = cycle[(cycle.index(cur) + 1) % len(cycle)]
-                sim.repeat_disc = "off"
-            payload["repeat_disc"] = sim.repeat_disc
-            payload["repeat_track"] = sim.repeat_track
+                cur = str(status.get("repeat_track") or "off").lower()
+                next_disc = "off"
+                next_track = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else "all"
+            endpoint = "repeat"
+            body = {"repeat_disc": next_disc, "repeat_track": next_track}
+            payload["repeat_disc"] = next_disc
+            payload["repeat_track"] = next_track
+
+        req = urllib.request.Request(
+            f"{api_base}/{endpoint}",
+            data=json.dumps(body).encode("utf-8") if body is not None else b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as _r:
+                _r.read()
+        except Exception:
+            pass
+    else:
+        with sim.lock:
+            if action in ("volume_up", "volume_down"):
+                delta = 5 if action == "volume_up" else -5
+                sim.volume = max(0, min(100, sim.volume + delta))
+                payload["volume"] = sim.volume
+            elif action == "mute":
+                sim.muted = not sim.muted
+                payload["muted"] = sim.muted
+            elif action == "next":
+                tracks = sim._current_album()["tracks"]
+                sim.track_idx = (sim.track_idx + 1) % len(tracks)
+                sim.elapsed = 0
+            elif action == "prev":
+                tracks = sim._current_album()["tracks"]
+                sim.track_idx = (sim.track_idx - 1) % len(tracks)
+                sim.elapsed = 0
+            elif action in ("repeat_disc", "repeat_track"):
+                cycle = ("off", "all", "once")
+                if action == "repeat_disc":
+                    cur = sim.repeat_disc if sim.repeat_disc in cycle else "off"
+                    sim.repeat_disc = cycle[(cycle.index(cur) + 1) % len(cycle)]
+                    sim.repeat_track = "off"
+                else:
+                    cur = sim.repeat_track if sim.repeat_track in cycle else "off"
+                    sim.repeat_track = cycle[(cycle.index(cur) + 1) % len(cycle)]
+                    sim.repeat_disc = "off"
+                payload["repeat_disc"] = sim.repeat_disc
+                payload["repeat_track"] = sim.repeat_track
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.sendto(json.dumps(payload).encode("utf-8"), ("127.0.0.1", IPC_PORT))
