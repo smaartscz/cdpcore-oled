@@ -23,9 +23,12 @@ RSYNC_EXCLUDES=(
   --exclude 'ir_keymap.json'
   --exclude 'cover_cache/'
   --exclude 'venv/'
+  --exclude '.venv-sim/'
   --exclude '.git/'
   --exclude '.runtime/'
   --exclude '__pycache__/'
+  --exclude 'simulator.py'
+  --exclude 'requirements-sim.txt'
 )
 
 json_status() {
