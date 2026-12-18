@@ -420,7 +420,7 @@ HTML_PAGE = r"""<!doctype html>
 
     .cover-gallery-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
       gap: 0.65rem;
       margin-block-start: 0.75rem;
     }
@@ -450,11 +450,12 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     .cover-name {
-      font-size: 0.75rem;
+      font-size: 0.78rem;
+      line-height: 1.3;
       max-width: 100%;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
 
     .cover-meta {
@@ -1249,7 +1250,7 @@ HTML_PAGE = r"""<!doctype html>
 
           const name = document.createElement('div');
           name.className = 'cover-name';
-          name.title = item.filename;
+          name.title = item.label || item.filename;
           name.textContent = item.is_current ? `${item.label} (aktuální)` : item.label;
 
           const meta = document.createElement('div');
