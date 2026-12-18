@@ -121,21 +121,6 @@ EMPTY_API_STATES = frozenset({"idle", "no_disc", "empty"})
 ACTIVE_PLAYER_STATES = frozenset({"playing", "paused", "stopped", "loaded"})
 
 
-def load_env_file(env_path: Path) -> None:
-    """Load key=value pairs from .env into os.environ if not already set."""
-    if not env_path.is_file():
-        return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
 def parse_i2c_address(raw: str) -> int:
     """Parse hex or decimal I2C address string."""
     raw = raw.strip()
