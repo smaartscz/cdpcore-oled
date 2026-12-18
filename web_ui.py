@@ -449,25 +449,31 @@ HTML_PAGE = r"""<!doctype html>
       border-radius: 4px;
     }
 
-    .cover-name {
-      font-size: 0.78rem;
-      line-height: 1.3;
+    .cover-artist {
+      font-size: 0.82rem;
+      font-weight: 600;
+      line-height: 1.25;
       max-width: 100%;
       white-space: normal;
       overflow-wrap: anywhere;
-      word-break: break-word;
     }
 
-    .cover-meta {
-      font-size: 0.72rem;
-      opacity: 0.75;
+    .cover-album {
+      font-size: 0.76rem;
+      opacity: 0.82;
+      line-height: 1.25;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .cover-actions {
       display: flex;
-      gap: 0.35rem;
-      flex-wrap: wrap;
+      gap: 0.4rem;
       justify-content: center;
+      flex-wrap: nowrap;
+      margin-block-start: auto;
+      padding-block-start: 0.25rem;
     }
 
     .cover-card button {
@@ -1248,14 +1254,28 @@ HTML_PAGE = r"""<!doctype html>
           img.alt = item.label || item.filename;
           img.src = `/api/cache/image/${encodeURIComponent(item.filename)}?t=${bust}`;
 
-          const name = document.createElement('div');
-          name.className = 'cover-name';
-          name.title = item.label || item.filename;
-          name.textContent = item.is_current ? `${item.label} (aktuální)` : item.label;
+          card.title = `${item.filename} (${item.size} B)`;
+          card.append(img);
 
-          const meta = document.createElement('div');
-          meta.className = 'cover-meta';
-          meta.textContent = `${item.size} B`;
+          if (item.artist || item.album) {
+            if (item.artist) {
+              const artistEl = document.createElement('div');
+              artistEl.className = 'cover-artist';
+              artistEl.textContent = item.artist;
+              card.append(artistEl);
+            }
+            if (item.album) {
+              const albumEl = document.createElement('div');
+              albumEl.className = 'cover-album';
+              albumEl.textContent = item.is_current ? `${item.album} (aktuální)` : item.album;
+              card.append(albumEl);
+            }
+          } else {
+            const fallbackEl = document.createElement('div');
+            fallbackEl.className = 'cover-album';
+            fallbackEl.textContent = item.is_current ? `${item.label || item.filename} (aktuální)` : (item.label || item.filename);
+            card.append(fallbackEl);
+          }
 
           const actions = document.createElement('div');
           actions.className = 'cover-actions';
@@ -1294,7 +1314,7 @@ HTML_PAGE = r"""<!doctype html>
           });
 
           actions.append(replaceBtn, delBtn);
-          card.append(img, name, meta, actions);
+          card.append(actions);
           galleryGrid.appendChild(card);
         }
       } catch (err) {
@@ -2293,7 +2313,9 @@ class WebConfigServer:
                     runtime_dir = get_runtime_dir(app_dir)
                     current_name = _current_cover_filename(runtime_dir)
                     live_st = read_json_safe(runtime_dir / "status.json")
-                    live_label = _format_cover_label(str(live_st.get("artist") or ""), str(live_st.get("album") or ""))
+                    live_artist = str(live_st.get("artist") or "")
+                    live_album = str(live_st.get("album") or "")
+                    live_label = _format_cover_label(live_artist, live_album)
                     index = read_json_safe(cache_dir / "index.json") if (cache_dir / "index.json").is_file() else {}
                     if not isinstance(index, dict):
                         index = {}
@@ -2308,10 +2330,19 @@ class WebConfigServer:
                             st = p.stat()
                             is_cur = bool(current_name and p.name == current_name)
                             entry = index.get(p.name)
-                            entry_label = str(entry.get("label") or "") if isinstance(entry, dict) else ""
+                            if isinstance(entry, dict):
+                                artist = str(entry.get("artist") or (live_artist if is_cur else "") or "")
+                                album = str(entry.get("album") or (live_album if is_cur else "") or "")
+                                entry_label = str(entry.get("label") or "")
+                            else:
+                                artist = live_artist if is_cur else ""
+                                album = live_album if is_cur else ""
+                                entry_label = ""
                             label = entry_label or (live_label if is_cur else "") or p.stem
                             items.append({
                                 "filename": p.name,
+                                "artist": artist,
+                                "album": album,
                                 "label": label,
                                 "size": st.st_size,
                                 "mtime": int(st.st_mtime),
