@@ -32,11 +32,15 @@ from ir_control import (
     save_ir_keymap,
 )
 from runtime_ipc import (
+    atomic_write_json,
     get_runtime_dir,
     load_env_file,
     read_json_safe,
     send_oled_event,
 )
+
+UPDATE_CACHE_DIR = Path(os.environ.get("CDPCORE_OLED_CACHE_DIR", "/var/cache/cdpcore-oled"))
+RELEASE_REPO = os.environ.get("CDPCORE_OLED_RELEASE_REPO", "smaartscz/cdpcore-oled").strip()
 
 ENV_KEYS = (
     "OLED_I2C_PORT",
@@ -827,17 +831,37 @@ HTML_PAGE = r"""<!doctype html>
 
     <section id="panel-update" role="tabpanel" aria-labelledby="tab-update" hidden>
       <fieldset>
-        <legend>Aktualizace z GitHubu</legend>
-        <p class="hint">Vyber větev z repozitáře GitHub, ze které se má aplikace aktualizovat a restartovat.</p>
+        <legend>Aktualizace z GitHub Releases</legend>
+        <p class="hint">Bezpečná aktualizace přes oddělenou službu <code>cdpcore-oled-update.service</code> se zálohou a automatickým rollbackem při chybě.</p>
+        <div class="field">
+          <div id="release-summary" class="hint" style="margin: 4px 0 10px;">
+            Instalovaná verze: <strong id="cur-version">—</strong>
+            <span id="cur-git-info"></span><br>
+            Poslední release: <strong id="latest-release">—</strong>
+            <span id="release-badge"></span>
+          </div>
+          <div class="actions">
+            <button type="button" id="check-release-btn" class="secondary">Zkontrolovat aktualizace</button>
+            <button type="button" id="update-release-btn" disabled>Aktualizovat na release</button>
+          </div>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Pokročilé: Aktualizace z Git větve</legend>
+        <p class="hint">Přepne instalaci na vybranou větev z GitHubu (vhodné pro testování PR větví).</p>
         <div class="field">
           <label for="update-branch">Větev pro aktualizaci</label>
           <div class="actions">
             <select id="update-branch" aria-label="Větev pro aktualizaci" style="width: auto; min-width: 220px; max-width: 100%;">
               <option value="main">main</option>
             </select>
-            <button type="button" id="update-app-btn">Aktualizovat</button>
+            <button type="button" id="update-app-btn" class="secondary">Aktualizovat z větve</button>
           </div>
         </div>
+      </fieldset>
+      <fieldset id="update-status-box" hidden>
+        <legend>Průběh aktualizace</legend>
+        <div id="update-status-text" class="hint" style="margin: 4px 0;">—</div>
       </fieldset>
     </section>
   </main>
@@ -853,6 +877,10 @@ HTML_PAGE = r"""<!doctype html>
           document.getElementById(t.getAttribute('aria-controls')).hidden = !active;
         }
         if (tab.id === 'tab-diagnostics') loadDiagnostics();
+        if (tab.id === 'tab-update') {
+          checkLatestRelease();
+          pollUpdateStatus();
+        }
       });
     }
     const configForm = document.getElementById('config-form');
@@ -1160,24 +1188,148 @@ HTML_PAGE = r"""<!doctype html>
       } catch (err) { showBanner(err.message, true); }
     });
 
-    document.getElementById('update-app-btn').addEventListener('click', async () => {
-      const btn = document.getElementById('update-app-btn');
-      const branch = (document.getElementById('update-branch') || {}).value || 'main';
-      btn.disabled = true;
+    let latestReleaseTag = '';
+    let updatePollTimer = null;
+
+    const PHASE_LABELS = {
+      queued: 'Zařazeno do fronty…',
+      snapshot: 'Vytvářím zálohu pro případný rollback…',
+      downloading: 'Stahuji balíček release z GitHubu…',
+      extracting: 'Rozbaluji archiv…',
+      fetching: 'Stahuji změny z GitHubu…',
+      installing: 'Instaluji nové soubory…',
+      installing_python: 'Aktualizuji Python závislosti…',
+      restarting: 'Restartuji služby (OLED, IR)…',
+      success: 'Aktualizace úspěšně dokončena.',
+      failed: 'Aktualizace selhala — proveden rollback.',
+    };
+
+    function setUpdateButtonsDisabled(disabled) {
+      const rb = document.getElementById('update-release-btn');
+      const bb = document.getElementById('update-app-btn');
+      if (rb) rb.disabled = disabled || !latestReleaseTag;
+      if (bb) bb.disabled = disabled;
+    }
+
+    async function checkLatestRelease() {
+      const curEl = document.getElementById('cur-version');
+      const gitEl = document.getElementById('cur-git-info');
+      const latEl = document.getElementById('latest-release');
+      const badgeEl = document.getElementById('release-badge');
+      const updBtn = document.getElementById('update-release-btn');
+      if (!curEl) return;
+      badgeEl.textContent = ' (kontroluji…)';
+      try {
+        const res = await fetch('/api/system/update/check');
+        const info = await res.json();
+        curEl.textContent = info.current_version || 'unknown';
+        gitEl.textContent = info.current_branch
+          ? ` (${info.current_branch}${info.current_commit ? ' @ ' + info.current_commit : ''})`
+          : '';
+        if (info.error) {
+          latestReleaseTag = '';
+          latEl.textContent = 'nedostupný';
+          badgeEl.textContent = ` (${info.error})`;
+          updBtn.disabled = true;
+          return;
+        }
+        latestReleaseTag = info.latest_tag || '';
+        latEl.textContent = latestReleaseTag || '—';
+        if (info.update_available) {
+          badgeEl.textContent = ' — nová verze dostupná';
+          updBtn.textContent = `Aktualizovat na ${latestReleaseTag}`;
+          updBtn.disabled = false;
+        } else {
+          badgeEl.textContent = ' — aktuální';
+          updBtn.textContent = latestReleaseTag ? `Přeinstalovat ${latestReleaseTag}` : 'Aktualizovat na release';
+          updBtn.disabled = !latestReleaseTag;
+        }
+      } catch (err) {
+        badgeEl.textContent = ' (chyba kontroly)';
+      }
+    }
+
+    function scheduleUpdatePoll() {
+      if (updatePollTimer) clearTimeout(updatePollTimer);
+      updatePollTimer = setTimeout(pollUpdateStatus, 1200);
+    }
+
+    async function pollUpdateStatus(expectRestart = false) {
+      const box = document.getElementById('update-status-box');
+      const txt = document.getElementById('update-status-text');
+      if (!box || !txt) return;
+      try {
+        const res = await fetch('/api/system/update/status');
+        const st = await res.json();
+        const phase = st.phase || '';
+        if (!phase && !st.running) {
+          if (expectRestart) scheduleUpdatePoll();
+          return;
+        }
+        box.hidden = false;
+        const label = PHASE_LABELS[phase] || phase || 'Pracuji…';
+        let detail = label;
+        if (st.target) detail += ` [${st.mode || ''}: ${st.target}]`;
+        if (st.error) detail += ` — ${st.error}`;
+        if (st.reverted_to && phase === 'failed') detail += ` (obnoveno: ${st.reverted_to})`;
+        txt.textContent = detail;
+
+        if (st.running || (phase && phase !== 'success' && phase !== 'failed')) {
+          setUpdateButtonsDisabled(true);
+          scheduleUpdatePoll();
+        } else if (phase === 'success') {
+          setUpdateButtonsDisabled(false);
+          if (expectRestart || updatePollTimer) {
+            showBanner('Aktualizace dokončena, obnovuji stránku…');
+            setTimeout(() => location.reload(), 1500);
+          }
+          updatePollTimer = null;
+        } else if (phase === 'failed') {
+          setUpdateButtonsDisabled(false);
+          showBanner(detail, true);
+          updatePollTimer = null;
+        }
+      } catch (_) {
+        box.hidden = false;
+        txt.textContent = 'Služba WebGUI se restartuje, čekám na obnovení spojení…';
+        setUpdateButtonsDisabled(true);
+        if (updatePollTimer) clearTimeout(updatePollTimer);
+        updatePollTimer = setTimeout(() => pollUpdateStatus(true), 1200);
+      }
+    }
+
+    async function triggerUpdate(mode, target) {
+      setUpdateButtonsDisabled(true);
+      const box = document.getElementById('update-status-box');
+      const txt = document.getElementById('update-status-text');
+      if (box && txt) {
+        box.hidden = false;
+        txt.textContent = `Spouštím aktualizaci (${mode}: ${target})…`;
+      }
       try {
         const res = await fetch('/api/system/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ branch }),
+          body: JSON.stringify({ mode, target }),
         });
         const out = await res.json();
         if (!res.ok) throw new Error(out.error || 'Chyba aktualizace');
         showBanner(out.message);
-        setTimeout(() => location.reload(), 8000);
+        scheduleUpdatePoll();
       } catch (err) {
         showBanner(err.message, true);
-        btn.disabled = false;
+        setUpdateButtonsDisabled(false);
       }
+    }
+
+    document.getElementById('check-release-btn').addEventListener('click', checkLatestRelease);
+    document.getElementById('update-release-btn').addEventListener('click', () => {
+      if (!latestReleaseTag) return;
+      triggerUpdate('release', latestReleaseTag);
+    });
+    document.getElementById('update-app-btn').addEventListener('click', () => {
+      const branch = (document.getElementById('update-branch') || {}).value || 'main';
+      triggerUpdate('branch', branch);
     });
 
     document.getElementById('display-test-btn').addEventListener('click', async () => {
@@ -1327,6 +1479,105 @@ HTML_PAGE = r"""<!doctype html>
 </body>
 </html>
 """
+
+
+def _parse_semver(tag: str) -> tuple[int, ...]:
+    """Parse version string like 'v3.0.3' into an integer tuple."""
+    clean = tag.strip().lstrip("vV")
+    nums = [int(p) for p in re.findall(r"\d+", clean)[:4]]
+    return tuple(nums) if nums else (0,)
+
+
+def _read_local_version(app_dir: Path) -> str:
+    """Read local VERSION file if present."""
+    ver_file = app_dir / "VERSION"
+    if ver_file.is_file():
+        try:
+            text = ver_file.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    return "unknown"
+
+
+def _check_latest_release(app_dir: Path) -> dict[str, Any]:
+    """Query GitHub Releases API for latest release and compare with local VERSION."""
+    current_version = _read_local_version(app_dir)
+    current_branch = ""
+    current_commit = ""
+    git_bin = shutil.which("git")
+    if git_bin and (app_dir / ".git").exists():
+        try:
+            current_branch = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+            current_commit = subprocess.check_output(
+                [git_bin, "-C", str(app_dir), "rev-parse", "--short", "HEAD"],
+                text=True,
+                timeout=2,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    result: dict[str, Any] = {
+        "current_version": current_version,
+        "current_branch": current_branch,
+        "current_commit": current_commit,
+        "latest_tag": "",
+        "latest_version": "",
+        "release_name": "",
+        "release_url": "",
+        "published_at": "",
+        "update_available": False,
+        "error": None,
+    }
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "cdpcore-oled-updater/1.0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        latest_tag = str(payload.get("tag_name") or "").strip()
+        latest_ver = latest_tag.lstrip("vV")
+        result["latest_tag"] = latest_tag
+        result["latest_version"] = latest_ver
+        result["release_name"] = str(payload.get("name") or latest_tag)
+        result["release_url"] = str(payload.get("html_url") or "")
+        result["published_at"] = str(payload.get("published_at") or "")
+        if latest_ver and current_version != "unknown":
+            result["update_available"] = _parse_semver(latest_ver) > _parse_semver(current_version)
+        elif latest_ver:
+            result["update_available"] = True
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def _read_update_status() -> dict[str, Any]:
+    """Read updater progress JSON and check whether update service is running."""
+    status_path = UPDATE_CACHE_DIR / "update_status.json"
+    data = read_json_safe(status_path) if status_path.is_file() else {}
+    running = False
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "cdpcore-oled-update.service"],
+            timeout=2,
+            check=False,
+        )
+        running = proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        running = False
+    if not isinstance(data, dict):
+        data = {}
+    data["running"] = running
+    return data
 
 
 def read_env_dict(env_path: Path) -> dict[str, str]:
@@ -1701,6 +1952,14 @@ class WebConfigServer:
                     self.wfile.write(body)
                     return
 
+                if self.path == "/api/system/update/check":
+                    self._send_json(_check_latest_release(parent.env_path.parent))
+                    return
+
+                if self.path == "/api/system/update/status":
+                    self._send_json(_read_update_status())
+                    return
+
                 if self.path == "/api/git/branches":
                     app_dir = parent.env_path.parent
                     branches = ["main"]
@@ -1967,23 +2226,71 @@ class WebConfigServer:
                     return
 
                 if self.path == "/api/system/update":
-                    update_script = parent.env_path.parent / "update.sh"
-                    if not update_script.is_file():
-                        self._send_json({"error": "Skript update.sh nenalezen."}, HTTPStatus.NOT_FOUND)
-                        return
-                    branch = str(data.get("branch") or "main").strip()
-                    if not re.fullmatch(r"[A-Za-z0-9._/-]+", branch) or branch.startswith("-"):
-                        self._send_json({"error": "Neplatný název větve."}, HTTPStatus.BAD_REQUEST)
+                    app_dir = parent.env_path.parent
+                    mode = str(data.get("mode") or "").strip().lower()
+                    target = str(data.get("target") or "").strip()
+                    if not mode:
+                        if data.get("tag"):
+                            mode = "release"
+                            target = str(data.get("tag")).strip()
+                        else:
+                            mode = "branch"
+                            target = str(data.get("branch") or "main").strip()
+                    if mode == "release":
+                        if not re.fullmatch(r"[A-Za-z0-9._-]+", target) or not target:
+                            self._send_json({"error": "Neplatný tag release."}, HTTPStatus.BAD_REQUEST)
+                            return
+                    elif mode == "branch":
+                        if not re.fullmatch(r"[A-Za-z0-9._/-]+", target) or target.startswith("-") or ".." in target:
+                            self._send_json({"error": "Neplatný název větve."}, HTTPStatus.BAD_REQUEST)
+                            return
+                    else:
+                        self._send_json({"error": "Neplatný režim aktualizace."}, HTTPStatus.BAD_REQUEST)
                         return
 
-                    def _run_update() -> None:
-                        threading.Event().wait(0.3)
-                        subprocess.Popen(["/bin/bash", str(update_script), branch])
+                    if _read_update_status().get("running"):
+                        self._send_json({"error": "Aktualizace již probíhá."}, HTTPStatus.CONFLICT)
+                        return
 
-                    threading.Thread(target=_run_update, daemon=True).start()
+                    try:
+                        UPDATE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                        atomic_write_json(
+                            UPDATE_CACHE_DIR / "update_request.json",
+                            {"mode": mode, "target": target},
+                        )
+                        atomic_write_json(
+                            UPDATE_CACHE_DIR / "update_status.json",
+                            {"phase": "queued", "mode": mode, "target": target},
+                        )
+                    except OSError as exc:
+                        self._send_json({"error": f"Nelze zapsat požadavek: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                        return
+
+                    unit_path = Path("/etc/systemd/system/cdpcore-oled-update.service")
+                    if unit_path.is_file():
+                        try:
+                            subprocess.run(
+                                ["systemctl", "start", "--no-block", "cdpcore-oled-update.service"],
+                                check=True,
+                                timeout=5,
+                            )
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            self._send_json({"error": f"Nelze spustit updater službu: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                            return
+                    else:
+                        updater_bin = Path("/usr/local/bin/cdpcore-oled-update")
+                        if not updater_bin.is_file():
+                            updater_bin = app_dir / "cdpcore-oled-update"
+                        if not updater_bin.is_file():
+                            self._send_json({"error": "Skript cdpcore-oled-update nenalezen."}, HTTPStatus.NOT_FOUND)
+                            return
+                        subprocess.Popen(["/bin/bash", str(updater_bin)], start_new_session=True)
+
                     self._send_json({
                         "ok": True,
-                        "message": f"Aktualizace z GitHubu ({branch}) spuštěna, stránka se za ~8 s obnoví…",
+                        "mode": mode,
+                        "target": target,
+                        "message": f"Aktualizace ({mode}: {target}) spuštěna…",
                     })
                     return
 

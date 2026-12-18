@@ -1,0 +1,10 @@
+[Unit]
+Description=CDPcore OLED Safe Self-Update Executor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/cdpcore-oled
+ExecStart=/usr/local/bin/cdpcore-oled-update

@@ -41,14 +41,17 @@ if [[ ! -f "${INSTALL_DIR}/.env" ]]; then
 fi
 
 chmod +x "${INSTALL_DIR}/install.sh" "${INSTALL_DIR}/update.sh" \
+  "${INSTALL_DIR}/cdpcore-oled-update" \
   "${INSTALL_DIR}/cdpcore-oled.py" "${INSTALL_DIR}/cdpcore-oled-boot.py" \
   "${INSTALL_DIR}/ir_control.py" "${INSTALL_DIR}/web_ui.py"
 
 echo "==> Nastavuji systemd služby..."
+install -m 0755 -o root -g root "${INSTALL_DIR}/cdpcore-oled-update" /usr/local/bin/cdpcore-oled-update
 cp "${INSTALL_DIR}/systemd/cdpcore-oled-boot.service" /etc/systemd/system/
 cp "${INSTALL_DIR}/systemd/cdpcore-oled.service" /etc/systemd/system/
 cp "${INSTALL_DIR}/systemd/cdpcore-oled-ir.service" /etc/systemd/system/
 cp "${INSTALL_DIR}/systemd/cdpcore-oled-web.service" /etc/systemd/system/
+cp "${INSTALL_DIR}/systemd/cdpcore-oled-update.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable cdpcore-oled-boot.service cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service
 systemctl restart cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service

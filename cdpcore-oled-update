@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# CDPcore OLED self-update executor.
+# Runs as root from cdpcore-oled-update.service, outside the WebGUI process.
+set -Eeuo pipefail
+
+CACHE_DIR="${CDPCORE_OLED_CACHE_DIR:-/var/cache/cdpcore-oled}"
+REQUEST_FILE="${CACHE_DIR}/update_request.json"
+STATUS_FILE="${CACHE_DIR}/update_status.json"
+BACKUP_DIR="${CACHE_DIR}/rollback"
+INSTALL_DIR="${CDPCORE_OLED_INSTALL_DIR:-/opt/cdpcore-oled}"
+DEFAULT_RELEASE_REPO="smaartscz/cdpcore-oled"
+RELEASE_REPO="${CDPCORE_OLED_RELEASE_REPO:-$DEFAULT_RELEASE_REPO}"
+REPO_TARBALL_BASE="https://codeload.github.com/${RELEASE_REPO}/tar.gz/refs/tags"
+
+TMP_DIR=""
+PREV_VERSION="unknown"
+MODE="unknown"
+TARGET="unknown"
+RESTORE_READY=0
+
+RSYNC_EXCLUDES=(
+  --exclude '.env'
+  --exclude 'ir_keymap.json'
+  --exclude 'cover_cache/'
+  --exclude 'venv/'
+  --exclude '.git/'
+  --exclude '.runtime/'
+  --exclude '__pycache__/'
+)
+
+json_status() {
+  local phase="$1"
+  shift || true
+  python3 - "$STATUS_FILE" "$phase" "$@" <<'PY'
+import json
+import sys
+import time
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = {"phase": sys.argv[2], "updated_at": int(time.time())}
+for item in sys.argv[3:]:
+    key, sep, value = item.partition("=")
+    if sep:
+        data[key] = value
+path.parent.mkdir(parents=True, exist_ok=True)
+tmp = path.with_suffix(path.suffix + ".tmp")
+tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+tmp.replace(path)
+PY
+}
+
+read_request() {
+  python3 - "$REQUEST_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+mode = str(data.get("mode") or "branch").strip().lower()
+target = str(data.get("target") or "").strip()
+if mode not in ("release", "branch") or not target:
+    raise SystemExit("invalid request")
+print(f"{mode}\n{target}")
+PY
+}
+
+restore_snapshot() {
+  if [[ "$RESTORE_READY" != "1" ]]; then
+    return 0
+  fi
+  if [[ -d "$BACKUP_DIR/app" ]]; then
+    rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$BACKUP_DIR/app/" "$INSTALL_DIR/"
+  fi
+  if [[ -d "$BACKUP_DIR/metadata" ]]; then
+    if [[ -f "$BACKUP_DIR/metadata/cdpcore-oled-update" ]]; then
+      install -m 0755 -o root -g root "$BACKUP_DIR/metadata/cdpcore-oled-update" /usr/local/bin/cdpcore-oled-update
+    fi
+    for svc in "$BACKUP_DIR/metadata/"cdpcore-oled*.service; do
+      if [[ -f "$svc" ]]; then
+        install -m 0644 -o root -g root "$svc" "/etc/systemd/system/$(basename "$svc")"
+      fi
+    done
+    systemctl daemon-reload || true
+  fi
+}
+
+fail_update() {
+  local message="$1"
+  trap - ERR
+  restore_snapshot || true
+  json_status failed "mode=$MODE" "target=$TARGET" "error=$message" "reverted_to=$PREV_VERSION"
+  systemctl restart cdpcore-oled.service || true
+  if systemctl is-enabled --quiet cdpcore-oled-ir.service || systemctl is-active --quiet cdpcore-oled-ir.service; then
+    systemctl restart cdpcore-oled-ir.service || true
+  fi
+  systemctl restart cdpcore-oled-web.service || true
+  exit 1
+}
+
+wait_service_active() {
+  local service="$1"
+  local i
+  for i in $(seq 1 15); do
+    if systemctl is-active --quiet "$service"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+  find "$CACHE_DIR" -maxdepth 1 -type d -name 'update.*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'fail_update "aktualizace selhala"' ERR
+
+mkdir -p "$CACHE_DIR"
+
+if [[ ! "$RELEASE_REPO" =~ ^[A-Za-z0-9._/-]+$ || "$RELEASE_REPO" != */* ]]; then
+  json_status failed "error=neplatný název repozitáře" "reverted_to=$PREV_VERSION"
+  exit 1
+fi
+
+if [[ ! -f "$REQUEST_FILE" ]]; then
+  fail_update "chybí soubor update_request.json"
+fi
+
+mapfile -t REQ_LINES < <(read_request) || fail_update "neplatný požadavek na aktualizaci"
+rm -f "$REQUEST_FILE"
+MODE="${REQ_LINES[0]:-}"
+TARGET="${REQ_LINES[1]:-}"
+
+if [[ "$MODE" == "release" ]]; then
+  if [[ ! "$TARGET" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    fail_update "neplatný tag release: $TARGET"
+  fi
+elif [[ "$MODE" == "branch" ]]; then
+  if [[ ! "$TARGET" =~ ^[A-Za-z0-9._/-]+$ || "$TARGET" == -* || "$TARGET" == *".."* ]]; then
+    fail_update "neplatný název větve: $TARGET"
+  fi
+else
+  fail_update "neznámý režim aktualizace: $MODE"
+fi
+
+if [[ -f "$INSTALL_DIR/VERSION" ]]; then
+  PREV_VERSION="$(tr -d '[:space:]' < "$INSTALL_DIR/VERSION")"
+fi
+
+TMP_DIR="$(mktemp -d "$CACHE_DIR/update.XXXXXX")"
+if [[ -f "$INSTALL_DIR/requirements.txt" ]]; then
+  cp -a "$INSTALL_DIR/requirements.txt" "$TMP_DIR/old_requirements.txt"
+else
+  : > "$TMP_DIR/old_requirements.txt"
+fi
+
+json_status snapshot "mode=$MODE" "target=$TARGET"
+rm -rf "$BACKUP_DIR"
+mkdir -p "$BACKUP_DIR/app" "$BACKUP_DIR/metadata"
+rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$INSTALL_DIR/" "$BACKUP_DIR/app/"
+if [[ -f /usr/local/bin/cdpcore-oled-update ]]; then
+  cp -a /usr/local/bin/cdpcore-oled-update "$BACKUP_DIR/metadata/cdpcore-oled-update"
+fi
+for svc in /etc/systemd/system/cdpcore-oled*.service; do
+  if [[ -f "$svc" ]]; then
+    cp -a "$svc" "$BACKUP_DIR/metadata/$(basename "$svc")"
+  fi
+done
+RESTORE_READY=1
+
+if [[ "$MODE" == "release" ]]; then
+  ARCHIVE="$TMP_DIR/source.tar.gz"
+  EXTRACT_ROOT="$TMP_DIR/src"
+  mkdir -p "$EXTRACT_ROOT"
+
+  json_status downloading "mode=$MODE" "target=$TARGET"
+  curl -fSL --proto '=https' --tlsv1.2 \
+    "${REPO_TARBALL_BASE}/${TARGET}" \
+    -o "$ARCHIVE"
+
+  json_status extracting "mode=$MODE" "target=$TARGET"
+  tar -xzf "$ARCHIVE" -C "$EXTRACT_ROOT"
+  SOURCE_DIR="$(find "$EXTRACT_ROOT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [[ -z "$SOURCE_DIR" || ! -f "$SOURCE_DIR/cdpcore-oled.py" || ! -f "$SOURCE_DIR/web_ui.py" ]]; then
+    fail_update "neplatný archiv release"
+  fi
+
+  json_status installing "mode=$MODE" "target=$TARGET"
+  rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$SOURCE_DIR/" "$INSTALL_DIR/"
+  printf '%s\n' "${TARGET#v}" > "$INSTALL_DIR/VERSION"
+else
+  if [[ ! -d "$INSTALL_DIR/.git" ]]; then
+    fail_update "složka $INSTALL_DIR není git repozitář (použijte Release)"
+  fi
+  json_status fetching "mode=$MODE" "target=$TARGET"
+  git -C "$INSTALL_DIR" config core.fileMode false
+  git -C "$INSTALL_DIR" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+  git -C "$INSTALL_DIR" fetch --prune --tags origin
+  if ! git -C "$INSTALL_DIR" show-ref --verify --quiet "refs/remotes/origin/${TARGET}"; then
+    fail_update "vzdálená větev origin/${TARGET} neexistuje"
+  fi
+
+  json_status installing "mode=$MODE" "target=$TARGET"
+  git -C "$INSTALL_DIR" reset --hard
+  git -C "$INSTALL_DIR" checkout -f -B "$TARGET" "origin/${TARGET}"
+fi
+
+if [[ -f "$INSTALL_DIR/cdpcore-oled-update" ]]; then
+  install -m 0755 -o root -g root "$INSTALL_DIR/cdpcore-oled-update" /usr/local/bin/cdpcore-oled-update
+fi
+for svc in "$INSTALL_DIR/systemd/"cdpcore-oled*.service; do
+  if [[ -f "$svc" ]]; then
+    install -m 0644 -o root -g root "$svc" "/etc/systemd/system/$(basename "$svc")"
+  fi
+done
+systemctl daemon-reload
+
+if [[ -f "$INSTALL_DIR/requirements.txt" ]] && ! cmp -s "$TMP_DIR/old_requirements.txt" "$INSTALL_DIR/requirements.txt"; then
+  json_status installing_python "mode=$MODE" "target=$TARGET"
+  "${INSTALL_DIR}/venv/bin/pip" install -r "${INSTALL_DIR}/requirements.txt"
+fi
+
+json_status restarting "mode=$MODE" "target=$TARGET"
+if ! systemctl restart cdpcore-oled.service || ! wait_service_active cdpcore-oled.service; then
+  fail_update "služba cdpcore-oled se nespustila"
+fi
+
+if systemctl is-enabled --quiet cdpcore-oled-ir.service || systemctl is-active --quiet cdpcore-oled-ir.service; then
+  if ! systemctl restart cdpcore-oled-ir.service || ! wait_service_active cdpcore-oled-ir.service; then
+    fail_update "služba cdpcore-oled-ir se nespustila"
+  fi
+fi
+
+RESTORE_READY=0
+json_status success "mode=$MODE" "target=$TARGET"
+systemctl restart cdpcore-oled-web.service

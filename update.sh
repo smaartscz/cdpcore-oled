@@ -35,10 +35,16 @@ echo "==> Aktualizuji Python závislosti..."
 "${INSTALL_DIR}/venv/bin/pip" install -r "${INSTALL_DIR}/requirements.txt"
 
 echo "==> Aktualizuji systemd služby a restartuji démony..."
+if [[ -f "${INSTALL_DIR}/cdpcore-oled-update" ]]; then
+  install -m 0755 -o root -g root "${INSTALL_DIR}/cdpcore-oled-update" /usr/local/bin/cdpcore-oled-update
+fi
 cp "${INSTALL_DIR}/systemd/cdpcore-oled-boot.service" /etc/systemd/system/
 cp "${INSTALL_DIR}/systemd/cdpcore-oled.service" /etc/systemd/system/
 cp "${INSTALL_DIR}/systemd/cdpcore-oled-ir.service" /etc/systemd/system/
 cp "${INSTALL_DIR}/systemd/cdpcore-oled-web.service" /etc/systemd/system/
+if [[ -f "${INSTALL_DIR}/systemd/cdpcore-oled-update.service" ]]; then
+  cp "${INSTALL_DIR}/systemd/cdpcore-oled-update.service" /etc/systemd/system/
+fi
 systemctl daemon-reload
 systemctl enable cdpcore-oled-ir.service cdpcore-oled-web.service >/dev/null 2>&1 || true
 systemctl restart cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service
