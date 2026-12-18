@@ -1295,6 +1295,8 @@ HTML_PAGE = r"""<!doctype html>
           delBtn.className = 'secondary';
           delBtn.textContent = 'Smazat';
           delBtn.addEventListener('click', async () => {
+            const targetLabel = item.label || item.filename;
+            if (!confirm(`Opravdu smazat obal "${targetLabel}"?`)) return;
             delBtn.disabled = true;
             try {
               const dr = await fetch('/api/cache/delete', {
@@ -1336,6 +1338,7 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     document.getElementById('clear-cache-btn').addEventListener('click', async () => {
+      if (!confirm('Opravdu vymazat celou cache obalů?')) return;
       try {
         const res = await fetch('/api/cache/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const out = await res.json();
@@ -1392,6 +1395,7 @@ HTML_PAGE = r"""<!doctype html>
     });
 
     document.getElementById('delete-current-cover-btn').addEventListener('click', async () => {
+      if (!confirm('Opravdu smazat obal aktuálního CD?')) return;
       try {
         const res = await fetch('/api/cache/delete_current', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const out = await res.json();
