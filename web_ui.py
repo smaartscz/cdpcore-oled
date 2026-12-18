@@ -1782,6 +1782,48 @@ def _read_update_status() -> dict[str, Any]:
     return data
 
 
+def _format_cover_label(artist: str, album: str) -> str:
+    """Format human-readable label for a cached album cover."""
+    a = artist.strip()
+    b = album.strip()
+    if a and b and a != b:
+        return f"{a} – {b}"
+    return b or a
+
+
+def _update_cover_index(cache_dir: Path, filename: str, artist: str, album: str) -> None:
+    """Update cover_cache/index.json with human-readable label for filename."""
+    label = _format_cover_label(artist, album)
+    if not label:
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        idx_path = cache_dir / "index.json"
+        idx = read_json_safe(idx_path) if idx_path.is_file() else {}
+        if not isinstance(idx, dict):
+            idx = {}
+        entry = {"artist": artist.strip(), "album": album.strip(), "label": label}
+        if idx.get(filename) != entry:
+            idx[filename] = entry
+            atomic_write_json(idx_path, idx)
+    except OSError:
+        pass
+
+
+def _remove_cover_index(cache_dir: Path, filename: str) -> None:
+    """Remove filename entry from cover_cache/index.json if present."""
+    try:
+        idx_path = cache_dir / "index.json"
+        if not idx_path.is_file():
+            return
+        idx = read_json_safe(idx_path)
+        if isinstance(idx, dict) and filename in idx:
+            del idx[filename]
+            atomic_write_json(idx_path, idx)
+    except OSError:
+        pass
+
+
 def _safe_cover_filename(name: str) -> str | None:
     """Validate cached cover filename to prevent path traversal."""
     clean = name.strip()
@@ -2247,7 +2289,13 @@ class WebConfigServer:
                 if self.path == "/api/cache/list":
                     app_dir = parent.env_path.parent
                     cache_dir = app_dir / "cover_cache"
-                    current_name = _current_cover_filename(get_runtime_dir(app_dir))
+                    runtime_dir = get_runtime_dir(app_dir)
+                    current_name = _current_cover_filename(runtime_dir)
+                    live_st = read_json_safe(runtime_dir / "status.json")
+                    live_label = _format_cover_label(str(live_st.get("artist") or ""), str(live_st.get("album") or ""))
+                    index = read_json_safe(cache_dir / "index.json") if (cache_dir / "index.json").is_file() else {}
+                    if not isinstance(index, dict):
+                        index = {}
                     items: list[dict[str, Any]] = []
                     if cache_dir.is_dir():
                         files = sorted(
@@ -2257,12 +2305,16 @@ class WebConfigServer:
                         )
                         for p in files:
                             st = p.stat()
+                            is_cur = bool(current_name and p.name == current_name)
+                            entry = index.get(p.name)
+                            entry_label = str(entry.get("label") or "") if isinstance(entry, dict) else ""
+                            label = entry_label or (live_label if is_cur else "") or p.stem
                             items.append({
                                 "filename": p.name,
-                                "label": p.stem,
+                                "label": label,
                                 "size": st.st_size,
                                 "mtime": int(st.st_mtime),
-                                "is_current": bool(current_name and p.name == current_name),
+                                "is_current": is_cur,
                             })
                     self._send_json({"items": items})
                     return
@@ -2459,6 +2511,7 @@ class WebConfigServer:
                     if img_path.is_file():
                         img_path.unlink()
                         deleted = True
+                    _remove_cover_index(img_path.parent, safe_name)
                     ipc_port = parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091"))
                     send_oled_event("reload_cover", port=ipc_port)
                     msg = f"Obal '{safe_name}' byl smazán." if deleted else f"Obal '{safe_name}' nebyl nalezen."
@@ -2681,6 +2734,10 @@ class WebUiDaemon:
                     removed += 1
                 except OSError:
                     pass
+            try:
+                (self.cover_cache_dir / "index.json").unlink(missing_ok=True)
+            except OSError:
+                pass
         send_oled_event("reload_cover", port=self.ipc_port)
         return removed
 
@@ -2702,6 +2759,7 @@ class WebUiDaemon:
         cache_path = self._current_cover_cache_path()
         if cache_path.is_file():
             cache_path.unlink()
+            _remove_cover_index(self.cover_cache_dir, cache_path.name)
             send_oled_event("reload_cover", port=self.ipc_port)
             return True
         return False
@@ -2719,6 +2777,13 @@ class WebUiDaemon:
 
         self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
         bmp.save(cache_path, format="PNG")
+        st = read_json_safe(self.runtime_dir / "status.json")
+        _update_cover_index(
+            self.cover_cache_dir,
+            cache_path.name,
+            str(st.get("artist") or ""),
+            str(st.get("album") or ""),
+        )
         send_oled_event("reload_cover", port=self.ipc_port)
         return cache_path.name
 

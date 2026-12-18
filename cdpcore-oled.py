@@ -41,6 +41,7 @@ from runtime_ipc import (
     atomic_write_json,
     get_runtime_dir,
     load_env_file,
+    read_json_safe,
 )
 
 try:
@@ -1272,8 +1273,35 @@ class OledDaemon:
                     removed += 1
                 except OSError:
                     pass
+            try:
+                (self.cover_cache_dir / "index.json").unlink(missing_ok=True)
+            except OSError:
+                pass
         self.clear_cover_cache()
         return removed
+
+    def _record_cover_index(self, filename: str, artist: str, album: str) -> None:
+        """Persist human-readable artist/album label for a cached cover PNG."""
+        a = artist.strip()
+        b = album.strip()
+        if a and b and a != b:
+            label = f"{a} – {b}"
+        else:
+            label = b or a
+        if not label:
+            return
+        try:
+            self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
+            idx_path = self.cover_cache_dir / "index.json"
+            idx = read_json_safe(idx_path) if idx_path.is_file() else {}
+            if not isinstance(idx, dict):
+                idx = {}
+            entry = {"artist": a, "album": b, "label": label}
+            if idx.get(filename) != entry:
+                idx[filename] = entry
+                atomic_write_json(idx_path, idx)
+        except OSError:
+            pass
 
     def upload_custom_cover(self, raw_bytes: bytes) -> str:
         """Convert uploaded image to 36x36 1-bit PNG and save for current disc."""
@@ -1296,6 +1324,7 @@ class OledDaemon:
         self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = self._cover_cache_path(disc_id, artist, album, total)
         bmp.save(cache_path, format="PNG")
+        self._record_cover_index(cache_path.name, artist, album)
         self._prune_cover_cache()
 
         key = (disc_id, artist, album, total)
@@ -1348,6 +1377,7 @@ class OledDaemon:
                     with Image.open(cache_path) as cached_img:
                         bmp = cached_img.convert("1")
                     os.utime(cache_path, None)
+                    self._record_cover_index(cache_path.name, artist, album)
                     self.cover_key = key
                     self.cover_bitmap = bmp
                     return bmp
@@ -1362,6 +1392,7 @@ class OledDaemon:
                 try:
                     self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
                     bmp.save(cache_path, format="PNG")
+                    self._record_cover_index(cache_path.name, artist, album)
                     self._prune_cover_cache()
                 except OSError:
                     pass
