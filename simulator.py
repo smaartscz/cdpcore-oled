@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from runtime_ipc import get_runtime_dir, read_json_safe
+
 API_PORT = 8000
 WEB_PORT = 8090
 IPC_PORT = 8091
@@ -111,6 +113,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       max-width: 100%;
       image-rendering: pixelated;
       background: #000;
+      transition: opacity 0.2s linear;
     }
     .meta { font-size: 13px; color: var(--muted); text-align: center; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
@@ -143,6 +146,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="oled-stage">
         <img id="oled-live" width="384" height="192" alt="Živý náhled OLED displeje">
         <div class="meta" id="sim-meta">Načítám stav simulátoru…</div>
+        <div class="meta" id="oled-meta"></div>
       </div>
     </div>
 
@@ -221,6 +225,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   <script>
     const img = document.getElementById('oled-live');
     const meta = document.getElementById('sim-meta');
+    const oledMeta = document.getElementById('oled-meta');
     const seekSlider = document.getElementById('seek-slider');
     const seekVal = document.getElementById('seek-val');
     const volSlider = document.getElementById('vol-slider');
@@ -332,10 +337,26 @@ DASHBOARD_HTML = r"""<!doctype html>
       } catch (_) {
         meta.textContent = 'Simulátor nedostupný.';
       }
+      try {
+        const ores = await fetch('/sim/oled-status');
+        const oled = await ores.json();
+        if (oled.is_asleep) {
+          img.style.opacity = '0';
+          if (oledMeta) oledMeta.textContent = 'OLED: VYPNUTO (Standby / Sleep)';
+        } else {
+          const c = typeof oled.contrast === 'number' ? oled.contrast : 70;
+          const opacity = Math.max(0.18, Math.min(1.0, 0.18 + (c / 255) * 0.82));
+          img.style.opacity = String(opacity);
+          if (oledMeta) {
+            const modeLabel = oled.display_mode === 'big' ? 'BIG MODE' : 'Standard';
+            oledMeta.textContent = `OLED: ${modeLabel} · Jas: ${c}/255${oled.is_dimmed ? ' (útlum)' : ''}`;
+          }
+        }
+      } catch (_) {}
     }
 
     setInterval(refreshPreview, 120);
-    setInterval(refreshMeta, 500);
+    setInterval(refreshMeta, 300);
     refreshPreview();
     refreshMeta();
   </script>
@@ -536,6 +557,10 @@ def make_handler(sim: SimulatorState) -> type[BaseHTTPRequestHandler]:
             if path == "/sim/info":
                 self._send_json(sim.snapshot())
                 return
+            if path == "/sim/oled-status":
+                repo_dir = Path(__file__).resolve().parent
+                self._send_json(read_json_safe(get_runtime_dir(repo_dir) / "status.json"))
+                return
             if path == "/repeat":
                 snap = sim.snapshot()
                 self._send_json({"repeat_disc": snap["repeat_disc"], "repeat_track": snap["repeat_track"]})
@@ -642,6 +667,7 @@ def main() -> int:
             sim.tick()
 
     threading.Thread(target=ticker, daemon=True).start()
+    ThreadingHTTPServer.allow_reuse_address = True
     server = ThreadingHTTPServer(("127.0.0.1", API_PORT), make_handler(sim))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 

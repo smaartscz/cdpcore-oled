@@ -1127,7 +1127,8 @@ class OledDaemon:
 
     def _publish_runtime_state(self, now: float, preview_dirty: bool) -> None:
         """Publish live status JSON and scaled OLED preview PNG to runtime_dir."""
-        if now - self._last_status_write >= 1.0:
+        status_interval = 0.25 if self.simulate else 1.0
+        if now - self._last_status_write >= status_interval:
             self._last_status_write = now
             try:
                 atomic_write_json(self.runtime_dir / "status.json", self.get_web_status())
@@ -1243,6 +1244,10 @@ class OledDaemon:
             "repeat_disc": self.last_repeat_disc or "off",
             "repeat_track": self.last_repeat_track or "off",
             "display_mode": self.display_mode,
+            "contrast": int(round(self._current_contrast)),
+            "target_contrast": int(self._target_contrast),
+            "is_dimmed": bool(self.is_dimmed),
+            "is_asleep": bool(self.is_asleep),
             "physical_disc": self.physical_disc,
             "cd_device": self.cd_device,
             "cache_count": len(cache_files),
