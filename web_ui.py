@@ -420,7 +420,7 @@ HTML_PAGE = r"""<!doctype html>
 
     .cover-gallery-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
       gap: 0.65rem;
       margin-block-start: 0.75rem;
     }
@@ -437,7 +437,7 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     .cover-card.current {
-      border-color: var(--accent, #2563eb);
+      border-color: #22c55e;
     }
 
     .cover-thumb {
@@ -449,24 +449,31 @@ HTML_PAGE = r"""<!doctype html>
       border-radius: 4px;
     }
 
-    .cover-name {
-      font-size: 0.75rem;
+    .cover-artist {
+      font-size: 0.82rem;
+      font-weight: 600;
+      line-height: 1.25;
       max-width: 100%;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
-    .cover-meta {
-      font-size: 0.72rem;
-      opacity: 0.75;
+    .cover-album {
+      font-size: 0.76rem;
+      opacity: 0.82;
+      line-height: 1.25;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .cover-actions {
       display: flex;
-      gap: 0.35rem;
-      flex-wrap: wrap;
+      gap: 0.4rem;
       justify-content: center;
+      flex-wrap: nowrap;
+      margin-block-start: auto;
+      padding-block-start: 0.25rem;
     }
 
     .cover-card button {
@@ -1247,14 +1254,28 @@ HTML_PAGE = r"""<!doctype html>
           img.alt = item.label || item.filename;
           img.src = `/api/cache/image/${encodeURIComponent(item.filename)}?t=${bust}`;
 
-          const name = document.createElement('div');
-          name.className = 'cover-name';
-          name.title = item.filename;
-          name.textContent = item.is_current ? `${item.label} (aktuální)` : item.label;
+          card.title = `${item.filename} (${item.size} B)`;
+          card.append(img);
 
-          const meta = document.createElement('div');
-          meta.className = 'cover-meta';
-          meta.textContent = `${item.size} B`;
+          if (item.artist || item.album) {
+            if (item.artist) {
+              const artistEl = document.createElement('div');
+              artistEl.className = 'cover-artist';
+              artistEl.textContent = item.artist;
+              card.append(artistEl);
+            }
+            if (item.album) {
+              const albumEl = document.createElement('div');
+              albumEl.className = 'cover-album';
+              albumEl.textContent = item.is_current ? `${item.album} (aktuální)` : item.album;
+              card.append(albumEl);
+            }
+          } else {
+            const fallbackEl = document.createElement('div');
+            fallbackEl.className = 'cover-album';
+            fallbackEl.textContent = item.is_current ? `${item.label || item.filename} (aktuální)` : (item.label || item.filename);
+            card.append(fallbackEl);
+          }
 
           const actions = document.createElement('div');
           actions.className = 'cover-actions';
@@ -1274,6 +1295,8 @@ HTML_PAGE = r"""<!doctype html>
           delBtn.className = 'secondary';
           delBtn.textContent = 'Smazat';
           delBtn.addEventListener('click', async () => {
+            const targetLabel = item.label || item.filename;
+            if (!confirm(`Opravdu smazat obal "${targetLabel}"?`)) return;
             delBtn.disabled = true;
             try {
               const dr = await fetch('/api/cache/delete', {
@@ -1293,7 +1316,7 @@ HTML_PAGE = r"""<!doctype html>
           });
 
           actions.append(replaceBtn, delBtn);
-          card.append(img, name, meta, actions);
+          card.append(actions);
           galleryGrid.appendChild(card);
         }
       } catch (err) {
@@ -1315,6 +1338,7 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     document.getElementById('clear-cache-btn').addEventListener('click', async () => {
+      if (!confirm('Opravdu vymazat celou cache obalů?')) return;
       try {
         const res = await fetch('/api/cache/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const out = await res.json();
@@ -1371,6 +1395,7 @@ HTML_PAGE = r"""<!doctype html>
     });
 
     document.getElementById('delete-current-cover-btn').addEventListener('click', async () => {
+      if (!confirm('Opravdu smazat obal aktuálního CD?')) return;
       try {
         const res = await fetch('/api/cache/delete_current', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const out = await res.json();
@@ -1780,6 +1805,48 @@ def _read_update_status() -> dict[str, Any]:
         data = {}
     data["running"] = running
     return data
+
+
+def _format_cover_label(artist: str, album: str) -> str:
+    """Format human-readable label for a cached album cover."""
+    a = artist.strip()
+    b = album.strip()
+    if a and b and a != b:
+        return f"{a} – {b}"
+    return b or a
+
+
+def _update_cover_index(cache_dir: Path, filename: str, artist: str, album: str) -> None:
+    """Update cover_cache/index.json with human-readable label for filename."""
+    label = _format_cover_label(artist, album)
+    if not label:
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        idx_path = cache_dir / "index.json"
+        idx = read_json_safe(idx_path) if idx_path.is_file() else {}
+        if not isinstance(idx, dict):
+            idx = {}
+        entry = {"artist": artist.strip(), "album": album.strip(), "label": label}
+        if idx.get(filename) != entry:
+            idx[filename] = entry
+            atomic_write_json(idx_path, idx)
+    except OSError:
+        pass
+
+
+def _remove_cover_index(cache_dir: Path, filename: str) -> None:
+    """Remove filename entry from cover_cache/index.json if present."""
+    try:
+        idx_path = cache_dir / "index.json"
+        if not idx_path.is_file():
+            return
+        idx = read_json_safe(idx_path)
+        if isinstance(idx, dict) and filename in idx:
+            del idx[filename]
+            atomic_write_json(idx_path, idx)
+    except OSError:
+        pass
 
 
 def _safe_cover_filename(name: str) -> str | None:
@@ -2247,7 +2314,15 @@ class WebConfigServer:
                 if self.path == "/api/cache/list":
                     app_dir = parent.env_path.parent
                     cache_dir = app_dir / "cover_cache"
-                    current_name = _current_cover_filename(get_runtime_dir(app_dir))
+                    runtime_dir = get_runtime_dir(app_dir)
+                    current_name = _current_cover_filename(runtime_dir)
+                    live_st = read_json_safe(runtime_dir / "status.json")
+                    live_artist = str(live_st.get("artist") or "")
+                    live_album = str(live_st.get("album") or "")
+                    live_label = _format_cover_label(live_artist, live_album)
+                    index = read_json_safe(cache_dir / "index.json") if (cache_dir / "index.json").is_file() else {}
+                    if not isinstance(index, dict):
+                        index = {}
                     items: list[dict[str, Any]] = []
                     if cache_dir.is_dir():
                         files = sorted(
@@ -2257,12 +2332,25 @@ class WebConfigServer:
                         )
                         for p in files:
                             st = p.stat()
+                            is_cur = bool(current_name and p.name == current_name)
+                            entry = index.get(p.name)
+                            if isinstance(entry, dict):
+                                artist = str(entry.get("artist") or (live_artist if is_cur else "") or "")
+                                album = str(entry.get("album") or (live_album if is_cur else "") or "")
+                                entry_label = str(entry.get("label") or "")
+                            else:
+                                artist = live_artist if is_cur else ""
+                                album = live_album if is_cur else ""
+                                entry_label = ""
+                            label = entry_label or (live_label if is_cur else "") or p.stem
                             items.append({
                                 "filename": p.name,
-                                "label": p.stem,
+                                "artist": artist,
+                                "album": album,
+                                "label": label,
                                 "size": st.st_size,
                                 "mtime": int(st.st_mtime),
-                                "is_current": bool(current_name and p.name == current_name),
+                                "is_current": is_cur,
                             })
                     self._send_json({"items": items})
                     return
@@ -2459,6 +2547,7 @@ class WebConfigServer:
                     if img_path.is_file():
                         img_path.unlink()
                         deleted = True
+                    _remove_cover_index(img_path.parent, safe_name)
                     ipc_port = parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091"))
                     send_oled_event("reload_cover", port=ipc_port)
                     msg = f"Obal '{safe_name}' byl smazán." if deleted else f"Obal '{safe_name}' nebyl nalezen."
@@ -2681,6 +2770,10 @@ class WebUiDaemon:
                     removed += 1
                 except OSError:
                     pass
+            try:
+                (self.cover_cache_dir / "index.json").unlink(missing_ok=True)
+            except OSError:
+                pass
         send_oled_event("reload_cover", port=self.ipc_port)
         return removed
 
@@ -2702,6 +2795,7 @@ class WebUiDaemon:
         cache_path = self._current_cover_cache_path()
         if cache_path.is_file():
             cache_path.unlink()
+            _remove_cover_index(self.cover_cache_dir, cache_path.name)
             send_oled_event("reload_cover", port=self.ipc_port)
             return True
         return False
@@ -2719,6 +2813,13 @@ class WebUiDaemon:
 
         self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
         bmp.save(cache_path, format="PNG")
+        st = read_json_safe(self.runtime_dir / "status.json")
+        _update_cover_index(
+            self.cover_cache_dir,
+            cache_path.name,
+            str(st.get("artist") or ""),
+            str(st.get("album") or ""),
+        )
         send_oled_event("reload_cover", port=self.ipc_port)
         return cache_path.name
 
