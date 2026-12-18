@@ -1076,6 +1076,8 @@ class OledDaemon:
                         action,
                         volume=msg.get("volume"),
                         muted=msg.get("muted"),
+                        repeat_disc=msg.get("repeat_disc"),
+                        repeat_track=msg.get("repeat_track"),
                     )
 
     def _apply_ir_visual(
@@ -1083,6 +1085,8 @@ class OledDaemon:
         action: str,
         volume: Any = None,
         muted: Any = None,
+        repeat_disc: Any = None,
+        repeat_track: Any = None,
     ) -> None:
         """Apply immediate OLED visual reaction to an IR event."""
         self.last_playback_activity = time.monotonic()
@@ -1124,6 +1128,10 @@ class OledDaemon:
             else:
                 self.last_muted = not bool(self.last_muted)
             self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
+        elif action in ("repeat_disc", "repeat_track"):
+            self.last_repeat_disc = normalize_repeat_mode(repeat_disc)
+            self.last_repeat_track = normalize_repeat_mode(repeat_track)
+            self.repeat_overlay_until = time.monotonic() + REPEAT_OVERLAY_SEC
 
     def _publish_runtime_state(self, now: float, preview_dirty: bool) -> None:
         """Publish live status JSON and scaled OLED preview PNG to runtime_dir."""

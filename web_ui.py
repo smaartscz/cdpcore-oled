@@ -103,6 +103,8 @@ IR_ACTIONS = (
     ("volume_up", "Hlasitost +"),
     ("volume_down", "Hlasitost −"),
     ("mute", "Ztlumit (Mute)"),
+    ("repeat_disc", "Opakování CD (vyp / vše / 1×)"),
+    ("repeat_track", "Opakování skladby (vyp / vše / 1×)"),
     ("toggle_time", "Přepnout čas (uplynulý / zbývající)"),
     ("toggle_display_mode", "Přepnout režim displeje (Standardní / BIG MODE)"),
     ("power", "Standby displeje (Zap/Vyp)"),

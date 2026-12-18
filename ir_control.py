@@ -90,6 +90,15 @@ DEFAULT_KEYMAP: dict[str, str] = {
 }
 
 REPEATABLE_ACTIONS = frozenset({"volume_up", "volume_down", "seek_fwd", "seek_back"})
+REPEAT_CYCLE = ("off", "all", "once")
+
+
+def _next_repeat_mode(raw: Any) -> str:
+    """Cycle repeat scope value: off -> all -> once -> off."""
+    val = str(raw or "off").strip().lower()
+    if val not in REPEAT_CYCLE:
+        return "all"
+    return REPEAT_CYCLE[(REPEAT_CYCLE.index(val) + 1) % len(REPEAT_CYCLE)]
 
 
 def _read_device_name(path: str) -> str:
@@ -293,6 +302,7 @@ class IrDaemon:
 
         self.session = requests.Session()
         self._stop_event = threading.Event()
+        self._recent_repeat: tuple[str, str, float] = ("off", "off", 0.0)
         self._keymap_mtime = self._safe_mtime(self.keymap_path)
         self.controller = IrController(
             on_action=self.handle_action,
@@ -338,6 +348,24 @@ class IrDaemon:
             oled_extra["volume"] = new_vol
         elif action == "mute":
             oled_extra["muted"] = not bool(status.get("muted", False))
+        elif action in ("repeat_disc", "repeat_track"):
+            now_mono = time.monotonic()
+            if now_mono - self._recent_repeat[2] < 2.0:
+                cur_disc, cur_track, _ = self._recent_repeat
+            else:
+                cur_disc = str(status.get("repeat_disc") or "off")
+                cur_track = str(status.get("repeat_track") or "off")
+            if action == "repeat_disc":
+                next_disc = _next_repeat_mode(cur_disc)
+                next_track = "off"
+            else:
+                next_disc = "off"
+                next_track = _next_repeat_mode(cur_track)
+            self._recent_repeat = (next_disc, next_track, now_mono)
+            endpoint = "repeat"
+            payload = {"repeat_disc": next_disc, "repeat_track": next_track}
+            oled_extra["repeat_disc"] = next_disc
+            oled_extra["repeat_track"] = next_track
 
         send_oled_event("ir_action", oled_extra, port=self.ipc_port)
 

@@ -217,6 +217,8 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button onclick="sendIr('volume_down')">Vol −</button>
           <button onclick="sendIr('volume_up')">Vol +</button>
           <button onclick="sendIr('mute')">Mute</button>
+          <button onclick="sendIr('repeat_disc')">Repeat CD</button>
+          <button onclick="sendIr('repeat_track')">Repeat Track</button>
         </div>
       </div>
     </div>
@@ -510,6 +512,18 @@ def send_ipc_ir(action: str, sim: SimulatorState) -> None:
             tracks = sim._current_album()["tracks"]
             sim.track_idx = (sim.track_idx - 1) % len(tracks)
             sim.elapsed = 0
+        elif action in ("repeat_disc", "repeat_track"):
+            cycle = ("off", "all", "once")
+            if action == "repeat_disc":
+                cur = sim.repeat_disc if sim.repeat_disc in cycle else "off"
+                sim.repeat_disc = cycle[(cycle.index(cur) + 1) % len(cycle)]
+                sim.repeat_track = "off"
+            else:
+                cur = sim.repeat_track if sim.repeat_track in cycle else "off"
+                sim.repeat_track = cycle[(cycle.index(cur) + 1) % len(cycle)]
+                sim.repeat_disc = "off"
+            payload["repeat_disc"] = sim.repeat_disc
+            payload["repeat_track"] = sim.repeat_track
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.sendto(json.dumps(payload).encode("utf-8"), ("127.0.0.1", IPC_PORT))
