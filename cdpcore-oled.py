@@ -939,7 +939,12 @@ class _DummyOledDevice:
 
 
 def _dbfs_to_unit(raw: Any) -> float:
-    """Map dBFS reading from lavfi.astats ([-48, -1] dBFS) onto [0.0, 1.0]."""
+    """Map dBFS reading onto an analog VU linear-amplitude curve ([0.0, 1.0]).
+
+    Uses linear voltage/amplitude scaling calibrated so typical CD RMS levels
+    (-15 to -8 dBFS) swing expressively across ~34%-77% of the dial and
+    -6 dBFS RMS reaches ~96% instead of pinning against the stop.
+    """
     if raw is None:
         return 0.0
     text = str(raw).strip().lower()
@@ -951,7 +956,8 @@ def _dbfs_to_unit(raw: Any) -> float:
         return 0.0
     if not math.isfinite(db) or db <= -48.0:
         return 0.0
-    return max(0.0, min(1.0, (db + 48.0) / 47.0))
+    amp = 10.0 ** (db / 20.0)
+    return max(0.0, min(1.0, amp / 0.52))
 
 
 class MpvVuReader:
@@ -2129,8 +2135,9 @@ class OledDaemon:
             else:
                 rms_l, rms_r, pk_l, pk_r, ts = self.vu_reader.get_levels()
                 if want_live and (now - ts) < 0.6:
-                    target_l = min(1.0, rms_l * 0.75 + pk_l * 0.35)
-                    target_r = min(1.0, rms_r * 0.75 + pk_r * 0.35)
+                    # Drive analog VU needle directly from RMS so brickwalled CD peaks don't pin the dial
+                    target_l = rms_l
+                    target_r = rms_r
                 else:
                     # Synthetic lively stereo pattern for simulator or WebUI demo preview
                     beat = 0.5 + 0.5 * math.sin(now * 6.3)
