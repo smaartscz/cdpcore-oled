@@ -108,6 +108,7 @@ IR_ACTIONS = (
     ("toggle_time", "Přepnout čas (uplynulý / zbývající)"),
     ("toggle_display_mode", "Přepnout režim displeje (Standardní / BIG MODE)"),
     ("power", "Standby displeje (Zap/Vyp)"),
+    ("shutdown", "Bezpečně vypnout systém (Poweroff)"),
 )
 
 HTML_PAGE = r"""<!doctype html>
@@ -640,6 +641,7 @@ HTML_PAGE = r"""<!doctype html>
             <div class="actions" style="margin-block-start: 0.4rem;">
               <button type="button" id="clear-cache-btn">Vymazat cache</button>
               <button type="button" id="restart-svc-btn">Restartovat</button>
+              <button type="button" id="poweroff-svc-btn" class="secondary">Vypnout</button>
             </div>
           </div>
         </div>
@@ -1409,6 +1411,16 @@ HTML_PAGE = r"""<!doctype html>
     document.getElementById('restart-svc-btn').addEventListener('click', async () => {
       try {
         const res = await fetch('/api/service/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba');
+        showBanner(out.message);
+      } catch (err) { showBanner(err.message, true); }
+    });
+
+    document.getElementById('poweroff-svc-btn').addEventListener('click', async () => {
+      if (!confirm('Opravdu bezpečně vypnout celé Orange Pi?')) return;
+      try {
+        const res = await fetch('/api/system/poweroff', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const out = await res.json();
         if (!res.ok) throw new Error(out.error || 'Chyba');
         showBanner(out.message);
@@ -2615,6 +2627,28 @@ class WebConfigServer:
                     self._send_json({
                         "ok": True,
                         "message": "Služby (OLED, IR, WebGUI) se restartují…",
+                    })
+                    return
+
+                if self.path == "/api/system/poweroff":
+                    systemctl = shutil.which("systemctl")
+                    if not systemctl:
+                        self._send_json(
+                            {"error": "systemctl není na tomto systému dostupný (simulační režim)."},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    ipc_port = parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091"))
+                    send_oled_event("poweroff", port=ipc_port)
+
+                    def _poweroff() -> None:
+                        threading.Event().wait(1.8)
+                        subprocess.Popen([systemctl, "poweroff"])
+
+                    threading.Thread(target=_poweroff, daemon=True).start()
+                    self._send_json({
+                        "ok": True,
+                        "message": "Orange Pi se bezpečně vypíná…",
                     })
                     return
 

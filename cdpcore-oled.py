@@ -1034,6 +1034,8 @@ class OledDaemon:
                 self.apply_runtime_config(dict(os.environ))
             elif event == "reload_cover":
                 self.clear_cover_cache()
+            elif event == "poweroff":
+                self.shutdown_requested = True
             elif event == "display_test":
                 if self.is_asleep and not self.manual_display_off:
                     self._wake_display()

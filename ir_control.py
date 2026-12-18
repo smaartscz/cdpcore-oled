@@ -7,7 +7,9 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -329,6 +331,16 @@ class IrDaemon:
         status = read_json_safe(self.runtime_dir / "status.json")
         if action in ("power", "toggle_time", "toggle_display_mode"):
             send_oled_event("ir_action", {"action": action}, port=self.ipc_port)
+            return
+        if action == "shutdown":
+            send_oled_event("poweroff", port=self.ipc_port)
+            systemctl = shutil.which("systemctl")
+            if systemctl:
+                def _poweroff() -> None:
+                    threading.Event().wait(1.8)
+                    subprocess.Popen([systemctl, "poweroff"])
+
+                threading.Thread(target=_poweroff, daemon=True).start()
             return
 
         endpoint = action
