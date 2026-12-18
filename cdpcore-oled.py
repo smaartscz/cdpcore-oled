@@ -449,6 +449,51 @@ def draw_empty_cd_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     draw.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), outline="white", fill="black")
 
 
+def draw_big_volume_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, volume: int, muted: bool) -> None:
+    """Draw a large BIG MODE speaker icon with 1-3 sound waves or mute X."""
+    x0 = cx - 22
+    draw.rectangle((x0, cy - 8, x0 + 8, cy + 8), fill="white")
+    draw.polygon(
+        [(x0 + 8, cy - 8), (x0 + 21, cy - 17), (x0 + 21, cy + 17), (x0 + 8, cy + 8)],
+        fill="white",
+    )
+    if muted:
+        draw.line((x0 + 27, cy - 8, x0 + 43, cy + 8), fill="white", width=3)
+        draw.line((x0 + 27, cy + 8, x0 + 43, cy - 8), fill="white", width=3)
+    else:
+        waves = 0 if volume <= 0 else (1 if volume <= 33 else (2 if volume <= 66 else 3))
+        arc_cx = x0 + 19
+        for idx, r in enumerate((9, 16, 23), start=1):
+            if waves >= idx:
+                draw.arc((arc_cx - r, cy - r, arc_cx + r, cy + r), start=-48, end=48, fill="white", width=3)
+
+
+def draw_big_skip_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, direction: int) -> None:
+    """Draw a large BIG MODE skip-next (direction=1) or skip-prev (direction=-1) icon."""
+    if direction >= 0:
+        draw.polygon([(cx - 22, cy - 13), (cx - 22, cy + 13), (cx - 5, cy)], fill="white")
+        draw.polygon([(cx - 4, cy - 13), (cx - 4, cy + 13), (cx + 13, cy)], fill="white")
+        draw.rectangle((cx + 16, cy - 13, cx + 21, cy + 13), fill="white")
+    else:
+        draw.rectangle((cx - 21, cy - 13, cx - 16, cy + 13), fill="white")
+        draw.polygon([(cx - 13, cy), (cx + 4, cy - 13), (cx + 4, cy + 13)], fill="white")
+        draw.polygon([(cx + 5, cy), (cx + 22, cy - 13), (cx + 22, cy + 13)], fill="white")
+
+
+def draw_big_eject_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a large BIG MODE eject / open-tray icon."""
+    draw.polygon([(cx, cy - 15), (cx - 18, cy + 4), (cx + 18, cy + 4)], fill="white")
+    draw.rectangle((cx - 18, cy + 9, cx + 18, cy + 15), fill="white")
+
+
+def draw_big_no_cd_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a large BIG MODE crossed-out CD icon."""
+    draw.ellipse((cx - 18, cy - 18, cx + 18, cy + 18), outline="white", width=2, fill="black")
+    draw.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), outline="white", width=2, fill="black")
+    draw.line((cx - 20, cy + 20, cx + 20, cy - 20), fill="black", width=6)
+    draw.line((cx - 19, cy + 19, cx + 19, cy - 19), fill="white", width=3)
+
+
 def draw_warning_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     """Draw an 18x15 warning triangle with exclamation mark."""
     draw.polygon([(cx, cy - 7), (cx - 9, cy + 7), (cx + 9, cy + 7)], outline="white", fill="black")
@@ -813,6 +858,8 @@ class OledDaemon:
         self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         raw_render_mode = os.environ.get("OLED_RENDER_MODE", "quality").strip().lower()
         self.render_mode = "performance" if raw_render_mode == "performance" else "quality"
+        raw_display_mode = os.environ.get("OLED_DISPLAY_MODE", "normal").strip().lower()
+        self.display_mode = "big" if raw_display_mode == "big" else "normal"
         self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
         self.night_start = os.environ.get("OLED_NIGHT_START", "22:00").strip()
         self.night_end = os.environ.get("OLED_NIGHT_END", "07:00").strip()
@@ -839,7 +886,10 @@ class OledDaemon:
         self.font_10 = load_font("DejaVuSans.ttf", 10)
         self.font_11 = load_font("DejaVuSans.ttf", 11)
         self.font_11_bold = load_font("DejaVuSans-Bold.ttf", 11)
+        self.font_13 = load_font("DejaVuSans.ttf", 13)
+        self.font_14_bold = load_font("DejaVuSans-Bold.ttf", 14)
         self.font_15 = load_font("DejaVuSans-Bold.ttf", 15)
+        self.font_16_bold = load_font("DejaVuSans-Bold.ttf", 16)
         self.font_22 = load_font("DejaVuSans-Bold.ttf", 22)
 
         self.shutdown_requested = False
@@ -961,6 +1011,13 @@ class OledDaemon:
                     self.demo_screen_until = now_ts + dur
                     self.disc_welcome_start = now_ts
                     self.disc_welcome_until = now_ts + dur
+                elif screen in ("skip_next", "skip_prev"):
+                    self.display_test_until = 0.0
+                    self.demo_screen_mode = "playing"
+                    self.demo_screen_until = now_ts + dur
+                    self.skip_anim_dir = 1 if screen == "skip_next" else -1
+                    self.skip_anim_start = now_ts
+                    self.skip_anim_until = now_ts + dur
                 else:
                     self.display_test_until = 0.0
                     self.demo_screen_mode = screen
@@ -1001,6 +1058,9 @@ class OledDaemon:
                 self.is_dimmed = False
         if action == "toggle_time":
             self.time_display_mode = "remaining" if self.time_display_mode == "elapsed" else "elapsed"
+            return
+        if action == "toggle_display_mode":
+            self.display_mode = "big" if self.display_mode == "normal" else "normal"
             return
         if action in ("next", "prev"):
             now = time.monotonic()
@@ -1067,6 +1127,9 @@ class OledDaemon:
         if "OLED_RENDER_MODE" in cfg:
             raw_render_mode = str(cfg["OLED_RENDER_MODE"]).strip().lower()
             self.render_mode = "performance" if raw_render_mode == "performance" else "quality"
+        if "OLED_DISPLAY_MODE" in cfg:
+            raw_display_mode = str(cfg["OLED_DISPLAY_MODE"]).strip().lower()
+            self.display_mode = "big" if raw_display_mode == "big" else "normal"
         if "OLED_NIGHT_SCHEDULE_ENABLED" in cfg:
             self.night_schedule_enabled = str(cfg["OLED_NIGHT_SCHEDULE_ENABLED"]).strip().lower() in ("1", "true", "yes")
             self._night_window_cache_until = 0.0
@@ -1128,6 +1191,7 @@ class OledDaemon:
             "muted": bool(self.last_muted),
             "repeat_disc": self.last_repeat_disc or "off",
             "repeat_track": self.last_repeat_track or "off",
+            "display_mode": self.display_mode,
             "physical_disc": self.physical_disc,
             "cd_device": self.cd_device,
             "cache_count": len(cache_files),
@@ -1597,9 +1661,14 @@ class OledDaemon:
                 draw_centered_text(draw, "OK", 26, self.font_11_bold, WIDTH // 2)
             return
 
+        is_big = self.display_mode == "big"
+
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
             muted = bool(self.last_muted)
+            if is_big:
+                draw_big_volume_icon(draw, WIDTH // 2 + ox, y0 + 28, vol, muted)
+                return
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
                 radius=4,
@@ -1635,6 +1704,9 @@ class OledDaemon:
             # Ease-out glide across the center
             eased = 1.0 - (1.0 - p) * (1.0 - p)
             slide_px = int(round((-18 + 36 * eased) * self.skip_anim_dir))
+            if is_big:
+                draw_big_skip_icon(draw, WIDTH // 2 + ox + slide_px, y0 + 28, self.skip_anim_dir)
+                return
             skip_label = "DALŠÍ SKLADBA" if self.skip_anim_dir >= 0 else "PŘEDCHOZÍ"
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
@@ -1674,6 +1746,9 @@ class OledDaemon:
 
         if mode == "connecting":
             cx = WIDTH // 2 + ox
+            if is_big:
+                draw_centered_text(draw, "SPOJOVÁNÍ", y0 + 19, self.font_16_bold, cx)
+                return
             phase = int(now * 3) % 4
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
@@ -1688,6 +1763,9 @@ class OledDaemon:
 
         if mode == "api_timeout":
             cx = WIDTH // 2 + ox
+            if is_big:
+                draw_centered_text(draw, "BEZ SPOJENÍ", y0 + 19, self.font_16_bold, cx)
+                return
             draw.rounded_rectangle(
                 (2 + ox, y0 + 2, WIDTH - 3, y0 + 54),
                 radius=4,
@@ -1709,6 +1787,10 @@ class OledDaemon:
             msg = str(raw_err)[:42]
             line1 = msg[:21].strip()
             line2 = msg[21:42].strip()
+            if is_big:
+                draw_centered_text(draw, "CHYBA", y0 + 8, self.font_16_bold, cx)
+                draw_centered_text(draw, line1 or "Mechanika", y0 + 34, self.font_10, cx)
+                return
             draw.rounded_rectangle(
                 (2 + ox, y0 + 2, WIDTH - 3, y0 + 54),
                 radius=4,
@@ -1728,6 +1810,10 @@ class OledDaemon:
             self._last_welcome_disc = None
 
         if mode == "drive_disconnected":
+            if is_big:
+                draw_disconnected_drive_icon(draw, 20 + ox, y0 + 28)
+                draw.text((40 + ox, y0 + 19), "ODPOJENO", font=self.font_14_bold, fill="white")
+                return
             draw_disconnected_drive_icon(draw, 22 + ox, y0 + 28)
             draw.text((46 + ox, y0 + 14), "Mechanika", font=self.font_11_bold, fill="white")
             draw.text((46 + ox, y0 + 30), "odpojena", font=self.font_11_bold, fill="white")
@@ -1735,6 +1821,10 @@ class OledDaemon:
 
         if mode == "non_audio":
             cx = WIDTH // 2 + ox
+            if is_big:
+                draw_centered_text(draw, "NEAUDIO CD", y0 + 10, self.font_14_bold, cx)
+                draw_centered_text(draw, "DVD / DATA", y0 + 34, self.font_11, cx)
+                return
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
                 radius=4,
@@ -1749,6 +1839,10 @@ class OledDaemon:
         if mode == "inserting":
             phase = (now * 0.85) % 1.0
             dots = "." * (int(now * 2) % 4)
+            if is_big:
+                draw_inserting_disc_icon(draw, ox, y0, phase)
+                draw.text((36 + ox, y0 + 19), f"VKLÁDÁM{dots[:2]}", font=self.font_14_bold, fill="white")
+                return
             draw_inserting_disc_icon(draw, ox, y0, phase)
             draw.text((48 + ox, y0 + 14), f"Vkládám{dots}", font=self.font_11_bold, fill="white")
             draw.text((48 + ox, y0 + 32), "Načítám disk", font=self.font_10, fill="white")
@@ -1757,6 +1851,10 @@ class OledDaemon:
         if mode == "loading":
             angle = (now * 9.0) % (2.0 * math.pi)
             dots = "." * (int(now * 2) % 4)
+            if is_big:
+                draw_spinning_cd(draw, 20 + ox, y0 + 28, 15, angle)
+                draw.text((42 + ox, y0 + 19), f"NAČÍTÁM{dots[:2]}", font=self.font_14_bold, fill="white")
+                return
             draw_spinning_cd(draw, 22 + ox, y0 + 28, 14, angle)
             draw.text((46 + ox, y0 + 14), f"Načítám{dots}", font=self.font_11_bold, fill="white")
             draw.text((46 + ox, y0 + 32), "Čtení disku", font=self.font_10, fill="white")
@@ -1764,6 +1862,9 @@ class OledDaemon:
 
         if mode == "tray_open":
             cx = WIDTH // 2 + ox
+            if is_big:
+                draw_big_eject_icon(draw, cx, y0 + 28)
+                return
             draw.rounded_rectangle(
                 (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
                 radius=4,
@@ -1780,9 +1881,15 @@ class OledDaemon:
             if now - self.last_empty_move >= EMPTY_SAVER_INTERVAL_SEC:
                 self.last_empty_move = now
                 step = int(now // EMPTY_SAVER_INTERVAL_SEC)
-                positions = [(8, 8), (22, 14), (10, 28), (24, 34), (12, 20)]
+                if is_big:
+                    positions = [(64, 28), (48, 26), (80, 30), (56, 32)]
+                else:
+                    positions = [(8, 8), (22, 14), (10, 28), (24, 34), (12, 20)]
                 self.empty_saver_pos = positions[step % len(positions)]
             ex, ey = self.empty_saver_pos
+            if is_big:
+                draw_big_no_cd_icon(draw, ex, Y_OFF + ey)
+                return
             draw_empty_cd_icon(draw, ex + 9, Y_OFF + ey + 9)
             draw.text((ex + 22, Y_OFF + ey + 1), "Žádné CD", font=self.font_15, fill="white")
             return
@@ -1813,6 +1920,12 @@ class OledDaemon:
 
         if mode == "paused":
             cx = WIDTH // 2 + ox
+            if is_big:
+                pulse = int(round(2.5 * math.sin(now * 3.5)))
+                draw.rectangle((cx - 12 - pulse, y0 + 4, cx - 4 - pulse, y0 + 26), fill="white")
+                draw.rectangle((cx + 4 + pulse, y0 + 4, cx + 12 + pulse, y0 + 26), fill="white")
+                draw_centered_text(draw, "PAUZA", y0 + 33, self.font_16_bold, cx)
+                return
             pulse = int(round(3.0 * math.sin(now * 3.5)))
             bob = int(round(2.5 * math.cos(now * 3.5)))
             draw.rounded_rectangle(
@@ -1836,9 +1949,9 @@ class OledDaemon:
             self.scroll_start = now
         scroll_elapsed = now - self.scroll_start
 
-        rx = ox + COVER_BOX_SIZE + 4
+        rx = ox + COVER_BOX_SIZE + (5 if is_big else 4)
         max_w = max(16, WIDTH - rx - 1)
-        cover_y = y0 + 2
+        cover_y = y0 + (9 if is_big else 2)
 
         # Left: 38x38 album cover with border, or CD-only fallback
         if cover_bmp is not None:
@@ -1857,6 +1970,75 @@ class OledDaemon:
                 16,
                 cd_angle,
             )
+
+        if is_big:
+            is_muted = bool(self.last_muted) or (self.last_volume == 0)
+            r_disc = normalize_repeat_mode(self.status_data.get("repeat_disc"))
+            r_track = normalize_repeat_mode(self.status_data.get("repeat_track"))
+            rep_info = format_repeat_indicator(r_disc, r_track)
+            if is_muted:
+                draw_speaker_icon(draw, ox + 12, y0 + 47, True)
+            elif rep_info is not None:
+                scope, count_label, _ = rep_info
+                rep_w = draw_repeat_icon(draw, ox, y0 + 47)
+                scope_x = ox + rep_w + 2
+                scope_w = (
+                    draw_small_cd_icon(draw, scope_x, y0 + 47)
+                    if scope == "disc"
+                    else draw_small_note_icon(draw, scope_x, y0 + 47)
+                )
+                draw_cached_text(draw, scope_x + scope_w + 2, y0 + 46, count_label, self.font_10)
+
+            title_speed = 20.0 if self.render_mode == "performance" else TITLE_SCROLL_SPEED
+            artist_speed = 10.0 if self.render_mode == "performance" else ARTIST_SCROLL_SPEED
+            if now < self.disc_welcome_until:
+                welcome_elapsed = now - self.disc_welcome_start
+                fast_scroll = welcome_elapsed + 1.2
+                self._has_active_scroll = draw_scrolling_text(
+                    draw,
+                    album or artist or "Audio CD",
+                    rx,
+                    y0 + 10,
+                    max_w,
+                    self.font_15,
+                    fast_scroll,
+                    title_speed,
+                ) or self._has_active_scroll
+                if album and artist and artist != album:
+                    self._has_active_scroll = draw_scrolling_text(
+                        draw,
+                        artist,
+                        rx,
+                        y0 + 32,
+                        max_w,
+                        self.font_13,
+                        fast_scroll,
+                        artist_speed,
+                    ) or self._has_active_scroll
+                return
+
+            self._has_active_scroll = draw_scrolling_text(
+                draw,
+                title,
+                rx,
+                y0 + 10,
+                max_w,
+                self.font_16_bold,
+                scroll_elapsed,
+                title_speed,
+            ) or self._has_active_scroll
+            sub_text = f"! C2: {c2_errors}" if c2_errors > 0 else artist
+            self._has_active_scroll = draw_scrolling_text(
+                draw,
+                sub_text,
+                rx,
+                y0 + 32,
+                max_w,
+                self.font_13,
+                scroll_elapsed,
+                artist_speed,
+            ) or self._has_active_scroll
+            return
 
         if now < self.disc_welcome_until:
             welcome_elapsed = now - self.disc_welcome_start
