@@ -80,6 +80,7 @@ COVER_TIMEOUT_SEC = 4.0
 MAX_CACHED_COVERS = 200
 VOLUME_OVERLAY_SEC = 3.0
 SKIP_ANIM_SEC = 0.6
+REPEAT_OVERLAY_SEC = 2.0
 
 # Scrolling text constants
 SCROLL_PAUSE_SEC = 1.5
@@ -335,6 +336,50 @@ def draw_speaker_icon(draw: ImageDraw.ImageDraw, x: int, y: int, muted: bool) ->
         draw.line((x + 8, y + 3, x + 8, y + 7), fill="white", width=1)
         draw.line((x + 10, y + 1, x + 10, y + 9), fill="white", width=1)
     return 13
+
+
+def normalize_repeat_mode(raw: Any) -> str:
+    """Normalize backend repeat scope value to off/all/once."""
+    val = str(raw or "off").strip().lower()
+    return val if val in ("off", "all", "once") else "off"
+
+
+def format_repeat_indicator(repeat_disc: str, repeat_track: str) -> tuple[str, str] | None:
+    """Return (compact_label, overlay_label) for active repeat state, or None."""
+    if repeat_disc == "all":
+        return ("CD ∞", "CELÉ CD (∞)")
+    if repeat_disc == "once":
+        return ("CD 1×", "CELÉ CD (1×)")
+    if repeat_track == "all":
+        return ("TRK ∞", "SKLADBA (∞)")
+    if repeat_track == "once":
+        return ("TRK 1×", "SKLADBA (1×)")
+    return None
+
+
+def draw_repeat_icon(draw: ImageDraw.ImageDraw, x: int, y: int) -> int:
+    """Draw a crisp 11x9 monochrome repeat-arrows icon and return its width."""
+    # Top arrow pointing right
+    draw.line((x + 1, y + 1, x + 9, y + 1), fill="white")
+    draw.line((x, y + 2, x, y + 4), fill="white")
+    draw.polygon([(x + 7, y), (x + 7, y + 2), (x + 9, y + 1)], fill="white")
+    # Bottom arrow pointing left
+    draw.line((x + 1, y + 7, x + 9, y + 7), fill="white")
+    draw.line((x + 10, y + 4, x + 10, y + 6), fill="white")
+    draw.polygon([(x + 3, y + 6), (x + 3, y + 8), (x + 1, y + 7)], fill="white")
+    return 11
+
+
+def draw_large_repeat_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a crisp 24x16 monochrome repeat-arrows icon centered at (cx, cy)."""
+    x0 = cx - 12
+    y0 = cy - 7
+    draw.line((x0 + 3, y0 + 2, x0 + 19, y0 + 2), fill="white", width=2)
+    draw.line((x0 + 2, y0 + 3, x0 + 2, y0 + 7), fill="white", width=2)
+    draw.polygon([(x0 + 17, y0 - 1), (x0 + 22, y0 + 2), (x0 + 17, y0 + 5)], fill="white")
+    draw.line((x0 + 5, y0 + 12, x0 + 21, y0 + 12), fill="white", width=2)
+    draw.line((x0 + 22, y0 + 7, x0 + 22, y0 + 11), fill="white", width=2)
+    draw.polygon([(x0 + 7, y0 + 9), (x0 + 2, y0 + 12), (x0 + 7, y0 + 15)], fill="white")
 
 
 def draw_large_muted_speaker(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
@@ -823,6 +868,9 @@ class OledDaemon:
         self.last_volume: int | None = None
         self.last_muted: bool | None = None
         self.volume_overlay_until = 0.0
+        self.last_repeat_disc: str | None = None
+        self.last_repeat_track: str | None = None
+        self.repeat_overlay_until = 0.0
         self.skip_anim_start = 0.0
         self.skip_anim_until = 0.0
         self.skip_anim_dir = 1
@@ -1056,6 +1104,8 @@ class OledDaemon:
             "disc_id": str(self.status_data.get("disc_id") or ""),
             "volume": self.last_volume,
             "muted": bool(self.last_muted),
+            "repeat_disc": self.last_repeat_disc or "off",
+            "repeat_track": self.last_repeat_track or "off",
             "physical_disc": self.physical_disc,
             "cd_device": self.cd_device,
             "cache_count": len(cache_files),
@@ -1203,6 +1253,19 @@ class OledDaemon:
                         self.last_volume = vol
                         self.last_muted = muted
                         self.volume_overlay_until = time.monotonic() + VOLUME_OVERLAY_SEC
+                if "repeat_disc" in data or "repeat_track" in data:
+                    r_disc = normalize_repeat_mode(data.get("repeat_disc"))
+                    r_track = normalize_repeat_mode(data.get("repeat_track"))
+                    if self.last_repeat_disc is None:
+                        self.last_repeat_disc = r_disc
+                        self.last_repeat_track = r_track
+                    elif (r_disc, r_track) != (self.last_repeat_disc, self.last_repeat_track):
+                        self.last_repeat_disc = r_disc
+                        self.last_repeat_track = r_track
+                        if str(data.get("state") or "").lower() in ACTIVE_PLAYER_STATES:
+                            now_ts = time.monotonic()
+                            self.repeat_overlay_until = now_ts + REPEAT_OVERLAY_SEC
+                            self.last_playback_activity = now_ts
             else:
                 self.api_ok = False
         except (requests.RequestException, ValueError):
@@ -1362,6 +1425,7 @@ class OledDaemon:
                 and mode == "playing"
                 and now >= self.volume_overlay_until
                 and now >= self.skip_anim_until
+                and now >= self.repeat_overlay_until
             ):
                 if now - self.last_playback_activity >= self.playback_dim_sec:
                     self._target_contrast = min(base_contrast, max(20, int(round(self.contrast_normal * 0.55))))
@@ -1386,6 +1450,8 @@ class OledDaemon:
             err if mode == "error" else None,
             self.last_volume,
             self.last_muted,
+            self.last_repeat_disc,
+            self.last_repeat_track,
         )
 
         if sig != self.last_idle_signature:
@@ -1556,6 +1622,23 @@ class OledDaemon:
             )
             draw_skip_icon(draw, WIDTH // 2 + ox + slide_px, y0 + 22, self.skip_anim_dir)
             draw_centered_text(draw, skip_label, y0 + 39, self.font_10, WIDTH // 2 + ox)
+            return
+
+        if now < self.repeat_overlay_until and mode in ACTIVE_PLAYER_STATES:
+            draw.rounded_rectangle(
+                (6 + ox, y0 + 2, WIDTH - 7, y0 + 54),
+                radius=4,
+                outline="white",
+                fill="black",
+            )
+            draw_large_repeat_icon(draw, WIDTH // 2 + ox, y0 + 15)
+            draw_centered_text(draw, "OPAKOVÁNÍ", y0 + 27, self.font_11_bold, WIDTH // 2 + ox)
+            rep_info = format_repeat_indicator(
+                self.last_repeat_disc or "off",
+                self.last_repeat_track or "off",
+            )
+            rep_label = rep_info[1] if rep_info else "VYPNUTO"
+            draw_centered_text(draw, rep_label, y0 + 40, self.font_10, WIDTH // 2 + ox)
             return
 
         if mode == "connecting":
@@ -1837,7 +1920,13 @@ class OledDaemon:
                 artist_speed,
             ) or self._has_active_scroll
 
-        # Right Row 4 (y0 + 38): Total duration
+        # Right Row 4 (y0 + 38): Repeat indicator & total duration
+        r_disc = normalize_repeat_mode(self.status_data.get("repeat_disc"))
+        r_track = normalize_repeat_mode(self.status_data.get("repeat_track"))
+        rep_info = format_repeat_indicator(r_disc, r_track)
+        if rep_info is not None:
+            rep_w = draw_repeat_icon(draw, rx, y0 + 39)
+            draw_cached_text(draw, rx + rep_w + 3, y0 + 38, rep_info[0], self.font_10)
         if mode not in ("stopped", "loaded") and duration > 0:
             dur_label = format_mmss(duration)
             dw, _ = text_size(draw, dur_label, self.font_10)
@@ -1867,6 +1956,7 @@ class OledDaemon:
         if (
             now < self.skip_anim_until
             or now < self.volume_overlay_until
+            or now < self.repeat_overlay_until
             or now < self.display_test_until
             or mode in ("inserting", "paused")
             or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
