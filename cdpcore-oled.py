@@ -22,9 +22,14 @@ from urllib.parse import urlparse, urlunparse
 
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
-from luma.core.interface.serial import i2c
-from luma.core.render import canvas
-from luma.oled.device import sh1106
+try:
+    from luma.core.interface.serial import i2c
+    from luma.core.render import canvas
+    from luma.oled.device import sh1106
+except ImportError:  # pragma: no cover - optional Windows/PC simulator fallback
+    i2c = None  # type: ignore[assignment]
+    canvas = None  # type: ignore[assignment]
+    sh1106 = None  # type: ignore[assignment]
 
 try:
     from smbus2 import i2c_msg
@@ -128,12 +133,20 @@ def parse_i2c_address(raw: str) -> int:
 
 
 def load_font(filename: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Load DejaVu TrueType font with fallback to default bitmap font."""
-    path = os.path.join(FONT_DIR, filename)
-    try:
-        return ImageFont.truetype(path, size)
-    except OSError:
-        return ImageFont.load_default()
+    """Load DejaVu TrueType font with cross-platform fallback."""
+    candidates = [os.path.join(FONT_DIR, filename)]
+    is_bold = "bold" in filename.lower()
+    win_names = ("arialbd.ttf", "segoeuib.ttf") if is_bold else ("arial.ttf", "segoeui.ttf")
+    win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for name in win_names:
+        candidates.append(os.path.join(win_fonts, name))
+        candidates.append(name)
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
 
 
 def text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> tuple[int, int]:
@@ -825,6 +838,31 @@ def play_shutdown_animation(device: sh1106, font_15: ImageFont.ImageFont) -> Non
     device.hide()
 
 
+class _DummyOledDevice:
+    """In-memory stub OLED device for zero-hardware PC simulation."""
+
+    width = WIDTH
+    height = HEIGHT
+
+    def contrast(self, _level: int) -> None:
+        pass
+
+    def show(self) -> None:
+        pass
+
+    def hide(self) -> None:
+        pass
+
+    def clear(self) -> None:
+        pass
+
+    def command(self, *_args: Any) -> None:
+        pass
+
+    def data(self, _buf: Any) -> None:
+        pass
+
+
 class OledDaemon:
     """Manages state polling, burn-in protection, and OLED rendering."""
 
@@ -878,8 +916,15 @@ class OledDaemon:
         self.ipc_port = int(os.environ.get("OLED_IPC_PORT", str(DEFAULT_OLED_IPC_PORT)))
 
         self.i2c_addr = i2c_addr
-        self.serial = i2c(port=i2c_port, address=i2c_addr)
-        self.device = sh1106(self.serial, width=WIDTH, height=HEIGHT)
+        self.simulate = os.environ.get("OLED_SIMULATE", "0").strip().lower() in ("1", "true", "yes")
+        if self.simulate:
+            self.serial = None
+            self.device = _DummyOledDevice()
+        else:
+            if i2c is None or sh1106 is None:
+                raise RuntimeError("luma.oled is required unless OLED_SIMULATE=1 is set")
+            self.serial = i2c(port=i2c_port, address=i2c_addr)
+            self.device = sh1106(self.serial, width=WIDTH, height=HEIGHT)
         self.device.contrast(self.contrast_normal)
         self.device.show()
 
@@ -999,7 +1044,8 @@ class OledDaemon:
                 if screen == "shutdown":
                     self.display_test_until = 0.0
                     self.demo_screen_until = 0.0
-                    play_shutdown_animation(self.device, self.font_15)
+                    if not self.simulate and canvas is not None:
+                        play_shutdown_animation(self.device, self.font_15)
                     if not self.manual_display_off:
                         self._wake_display()
                 elif screen == "pattern":
@@ -1086,7 +1132,8 @@ class OledDaemon:
                 atomic_write_json(self.runtime_dir / "status.json", self.get_web_status())
             except OSError:
                 pass
-        if preview_dirty and (now - self._last_preview_write >= (2.5 if self.render_mode == "performance" else 1.0)):
+        preview_interval = 0.08 if self.simulate else (2.5 if self.render_mode == "performance" else 1.0)
+        if preview_dirty and (now - self._last_preview_write >= preview_interval):
             self._last_preview_write = now
             try:
                 atomic_write_bytes(self.runtime_dir / "preview.png", self.get_preview_png())
@@ -1394,7 +1441,15 @@ class OledDaemon:
             return
         self.last_disc_poll = now
         prev = self.physical_disc
-        new_status = check_physical_disc(self.cd_device)
+        if self.simulate:
+            sim_disc = str(self.status_data.get("physical_disc") or "").strip().lower()
+            new_status = (
+                sim_disc
+                if sim_disc in ("audio", "non_audio", "empty", "tray_open", "not_ready", "disconnected")
+                else "empty"
+            )
+        else:
+            new_status = check_physical_disc(self.cd_device)
         if new_status in ("tray_open", "empty", "disconnected", "non_audio"):
             self._eject_grace_until = 0.0
         if now >= self._eject_grace_until and (
@@ -1607,6 +1662,8 @@ class OledDaemon:
                 continue
             self._last_pages[page] = page_raw
             any_dirty = True
+            if self.simulate:
+                continue
 
             page_buf = bytearray(WIDTH)
             for col_byte in range(row_bytes):
@@ -2224,7 +2281,8 @@ class OledDaemon:
                 self._ipc_sock.close()
             except OSError:
                 pass
-        play_shutdown_animation(self.device, self.font_15)
+        if not self.simulate and canvas is not None:
+            play_shutdown_animation(self.device, self.font_15)
         return 0
 
 
