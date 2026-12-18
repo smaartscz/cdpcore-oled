@@ -344,16 +344,16 @@ def normalize_repeat_mode(raw: Any) -> str:
     return val if val in ("off", "all", "once") else "off"
 
 
-def format_repeat_indicator(repeat_disc: str, repeat_track: str) -> tuple[str, str] | None:
-    """Return (compact_label, overlay_label) for active repeat state, or None."""
+def format_repeat_indicator(repeat_disc: str, repeat_track: str) -> tuple[str, str, str] | None:
+    """Return (scope, count_label, overlay_label) for active repeat state, or None."""
     if repeat_disc == "all":
-        return ("CD ∞", "CELÉ CD (∞)")
+        return ("disc", "∞", "CELÉ CD (∞)")
     if repeat_disc == "once":
-        return ("CD 1×", "CELÉ CD (1×)")
+        return ("disc", "1×", "CELÉ CD (1×)")
     if repeat_track == "all":
-        return ("TRK ∞", "SKLADBA (∞)")
+        return ("track", "∞", "SKLADBA (∞)")
     if repeat_track == "once":
-        return ("TRK 1×", "SKLADBA (1×)")
+        return ("track", "1×", "SKLADBA (1×)")
     return None
 
 
@@ -370,6 +370,24 @@ def draw_repeat_icon(draw: ImageDraw.ImageDraw, x: int, y: int) -> int:
     return 11
 
 
+def draw_small_cd_icon(draw: ImageDraw.ImageDraw, x: int, y: int) -> int:
+    """Draw a crisp 9x9 CD icon and return its width."""
+    draw.ellipse((x, y, x + 8, y + 8), outline="white", fill="black")
+    draw.rectangle((x + 3, y + 3, x + 5, y + 5), outline="white", fill="black")
+    return 9
+
+
+def draw_small_note_icon(draw: ImageDraw.ImageDraw, x: int, y: int) -> int:
+    """Draw a crisp 9x9 beamed musical note icon and return its width."""
+    draw.rectangle((x, y + 6, x + 2, y + 8), fill="white")
+    draw.rectangle((x + 6, y + 5, x + 8, y + 7), fill="white")
+    draw.line((x + 2, y + 1, x + 2, y + 7), fill="white")
+    draw.line((x + 8, y, x + 8, y + 6), fill="white")
+    draw.line((x + 2, y + 1, x + 8, y), fill="white")
+    draw.line((x + 2, y + 2, x + 8, y + 1), fill="white")
+    return 9
+
+
 def draw_large_repeat_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     """Draw a crisp 24x16 monochrome repeat-arrows icon centered at (cx, cy)."""
     x0 = cx - 12
@@ -380,6 +398,25 @@ def draw_large_repeat_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
     draw.line((x0 + 5, y0 + 12, x0 + 21, y0 + 12), fill="white", width=2)
     draw.line((x0 + 22, y0 + 7, x0 + 22, y0 + 11), fill="white", width=2)
     draw.polygon([(x0 + 7, y0 + 9), (x0 + 2, y0 + 12), (x0 + 7, y0 + 15)], fill="white")
+
+
+def draw_large_cd_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a crisp 15x15 CD icon centered at (cx, cy)."""
+    draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline="white", fill="black")
+    draw.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), outline="white", fill="black")
+    draw.line((cx + 3, cy - 3, cx + 5, cy - 5), fill="white")
+    draw.line((cx - 3, cy + 3, cx - 5, cy + 5), fill="white")
+
+
+def draw_large_note_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a crisp 14x14 beamed musical note icon centered at (cx, cy)."""
+    x0 = cx - 7
+    y0 = cy - 7
+    draw.ellipse((x0, y0 + 9, x0 + 4, y0 + 13), fill="white")
+    draw.ellipse((x0 + 9, y0 + 7, x0 + 13, y0 + 11), fill="white")
+    draw.line((x0 + 4, y0 + 2, x0 + 4, y0 + 11), fill="white", width=2)
+    draw.line((x0 + 13, y0, x0 + 13, y0 + 9), fill="white", width=2)
+    draw.polygon([(x0 + 4, y0 + 2), (x0 + 13, y0), (x0 + 13, y0 + 3), (x0 + 4, y0 + 5)], fill="white")
 
 
 def draw_large_muted_speaker(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
@@ -1631,14 +1668,23 @@ class OledDaemon:
                 outline="white",
                 fill="black",
             )
-            draw_large_repeat_icon(draw, WIDTH // 2 + ox, y0 + 15)
-            draw_centered_text(draw, "OPAKOVÁNÍ", y0 + 27, self.font_11_bold, WIDTH // 2 + ox)
+            cx = WIDTH // 2 + ox
             rep_info = format_repeat_indicator(
                 self.last_repeat_disc or "off",
                 self.last_repeat_track or "off",
             )
-            rep_label = rep_info[1] if rep_info else "VYPNUTO"
-            draw_centered_text(draw, rep_label, y0 + 40, self.font_10, WIDTH // 2 + ox)
+            if rep_info is not None:
+                scope, _, rep_label = rep_info
+                draw_large_repeat_icon(draw, cx - 10, y0 + 15)
+                if scope == "disc":
+                    draw_large_cd_icon(draw, cx + 14, y0 + 15)
+                else:
+                    draw_large_note_icon(draw, cx + 14, y0 + 15)
+            else:
+                rep_label = "VYPNUTO"
+                draw_large_repeat_icon(draw, cx, y0 + 15)
+            draw_centered_text(draw, "OPAKOVÁNÍ", y0 + 27, self.font_11_bold, cx)
+            draw_centered_text(draw, rep_label, y0 + 40, self.font_10, cx)
             return
 
         if mode == "connecting":
@@ -1925,8 +1971,15 @@ class OledDaemon:
         r_track = normalize_repeat_mode(self.status_data.get("repeat_track"))
         rep_info = format_repeat_indicator(r_disc, r_track)
         if rep_info is not None:
+            scope, count_label, _ = rep_info
             rep_w = draw_repeat_icon(draw, rx, y0 + 39)
-            draw_cached_text(draw, rx + rep_w + 3, y0 + 38, rep_info[0], self.font_10)
+            scope_x = rx + rep_w + 2
+            scope_w = (
+                draw_small_cd_icon(draw, scope_x, y0 + 39)
+                if scope == "disc"
+                else draw_small_note_icon(draw, scope_x, y0 + 39)
+            )
+            draw_cached_text(draw, scope_x + scope_w + 2, y0 + 38, count_label, self.font_10)
         if mode not in ("stopped", "loaded") and duration > 0:
             dur_label = format_mmss(duration)
             dw, _ = text_size(draw, dur_label, self.font_10)
