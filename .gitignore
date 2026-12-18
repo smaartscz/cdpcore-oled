@@ -1,6 +1,8 @@
 .env
 venv/
 .venv/
+.venv-sim/
+.runtime/
 __pycache__/
 *.py[cod]
 *.egg-info/

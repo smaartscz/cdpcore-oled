@@ -2194,10 +2194,18 @@ class WebConfigServer:
                     return
 
                 if self.path == "/api/service/restart":
+                    systemctl = shutil.which("systemctl")
+                    if not systemctl:
+                        self._send_json(
+                            {"error": "systemctl není na tomto systému dostupný (simulační režim)."},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+
                     def _restart() -> None:
                         threading.Event().wait(0.3)
                         subprocess.Popen([
-                            "systemctl",
+                            systemctl,
                             "restart",
                             "cdpcore-oled.service",
                             "cdpcore-oled-ir.service",
