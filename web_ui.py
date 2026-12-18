@@ -19,7 +19,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 import urllib.request
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from PIL import Image, ImageOps
 
@@ -416,6 +416,50 @@ HTML_PAGE = r"""<!doctype html>
       padding-block: 0.25rem;
     }
 
+    .cover-gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+      gap: 0.65rem;
+      margin-block-start: 0.75rem;
+    }
+
+    .cover-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.55rem;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.35rem;
+      text-align: center;
+    }
+
+    .cover-card.current {
+      border-color: var(--accent, #2563eb);
+    }
+
+    .cover-thumb {
+      width: 72px;
+      height: 72px;
+      image-rendering: pixelated;
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+
+    .cover-name {
+      font-size: 0.75rem;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .cover-meta {
+      font-size: 0.72rem;
+      opacity: 0.75;
+    }
+
     .diag-section {
       margin-block-start: 0.75rem;
       display: flex;
@@ -595,6 +639,13 @@ HTML_PAGE = r"""<!doctype html>
               <button type="button" id="delete-current-cover-btn" class="secondary">Smazat obal tohoto CD</button>
             </div>
           </div>
+        </details>
+        <details class="cover-upload" id="cover-gallery-details">
+          <summary>Galerie uložených obalů (<span id="cover-gallery-count">0</span>)</summary>
+          <div class="actions" style="margin-block-start: 0.65rem;">
+            <button type="button" id="refresh-gallery-btn" class="secondary">Obnovit galerii</button>
+          </div>
+          <div id="cover-gallery-grid" class="cover-gallery-grid"></div>
         </details>
       </fieldset>
     </section>
@@ -1081,6 +1132,8 @@ HTML_PAGE = r"""<!doctype html>
         document.getElementById('live-status').textContent = `Stav: ${stateText} | Skladba: ${trackText}`;
         const kb = ((st.cache_bytes || 0) / 1024).toFixed(1);
         document.getElementById('cache-status').textContent = `Cache obalů: ${st.cache_count || 0} položek (${kb} KB)`;
+        const galleryCount = document.getElementById('cover-gallery-count');
+        if (galleryCount) galleryCount.textContent = String(st.cache_count || 0);
         const driveErr = document.getElementById('drive-error');
         if (st.physical_disc === 'disconnected') {
           driveErr.textContent = `Mechanika není připojena (${st.cd_device || '/dev/sr0'} nenalezeno).`;
@@ -1116,6 +1169,91 @@ HTML_PAGE = r"""<!doctype html>
       reader.readAsText(file);
     });
 
+    const galleryDetails = document.getElementById('cover-gallery-details');
+    const galleryGrid = document.getElementById('cover-gallery-grid');
+
+    async function loadCoverGallery() {
+      if (!galleryGrid) return;
+      galleryGrid.replaceChildren();
+      try {
+        const res = await fetch('/api/cache/list');
+        const data = await res.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        const countEl = document.getElementById('cover-gallery-count');
+        if (countEl) countEl.textContent = String(items.length);
+        if (!items.length) {
+          const empty = document.createElement('p');
+          empty.className = 'hint';
+          empty.textContent = 'Cache obalů je prázdná.';
+          galleryGrid.appendChild(empty);
+          return;
+        }
+        const bust = Date.now();
+        for (const item of items) {
+          const card = document.createElement('div');
+          card.className = 'cover-card' + (item.is_current ? ' current' : '');
+
+          const img = document.createElement('img');
+          img.className = 'cover-thumb';
+          img.width = 72;
+          img.height = 72;
+          img.loading = 'lazy';
+          img.alt = item.label || item.filename;
+          img.src = `/api/cache/image/${encodeURIComponent(item.filename)}?t=${bust}`;
+
+          const name = document.createElement('div');
+          name.className = 'cover-name';
+          name.title = item.filename;
+          name.textContent = item.is_current ? `${item.label} (aktuální)` : item.label;
+
+          const meta = document.createElement('div');
+          meta.className = 'cover-meta';
+          meta.textContent = `${item.size} B`;
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'secondary';
+          delBtn.textContent = 'Smazat';
+          delBtn.addEventListener('click', async () => {
+            delBtn.disabled = true;
+            try {
+              const dr = await fetch('/api/cache/delete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filename: item.filename }),
+              });
+              const out = await dr.json();
+              if (!dr.ok) throw new Error(out.error || 'Chyba mazání');
+              showBanner(out.message);
+              await loadCoverGallery();
+              refreshStatus();
+            } catch (err) {
+              showBanner(err.message, true);
+              delBtn.disabled = false;
+            }
+          });
+
+          card.append(img, name, meta, delBtn);
+          galleryGrid.appendChild(card);
+        }
+      } catch (err) {
+        const msg = document.createElement('p');
+        msg.className = 'hint';
+        msg.textContent = 'Nepodařilo se načíst galerii: ' + err.message;
+        galleryGrid.appendChild(msg);
+      }
+    }
+
+    if (galleryDetails) {
+      galleryDetails.addEventListener('toggle', () => {
+        if (galleryDetails.open) loadCoverGallery();
+      });
+    }
+    const refreshGalleryBtn = document.getElementById('refresh-gallery-btn');
+    if (refreshGalleryBtn) {
+      refreshGalleryBtn.addEventListener('click', loadCoverGallery);
+    }
+
     document.getElementById('clear-cache-btn').addEventListener('click', async () => {
       try {
         const res = await fetch('/api/cache/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -1123,6 +1261,7 @@ HTML_PAGE = r"""<!doctype html>
         if (!res.ok) throw new Error(out.error || 'Chyba');
         showBanner(out.message);
         refreshStatus();
+        if (galleryDetails && galleryDetails.open) loadCoverGallery();
       } catch (err) { showBanner(err.message, true); }
     });
 
@@ -1143,6 +1282,7 @@ HTML_PAGE = r"""<!doctype html>
           showBanner(out.message);
           fileInput.value = '';
           refreshStatus();
+          if (galleryDetails && galleryDetails.open) loadCoverGallery();
         } catch (err) { showBanner(err.message, true); }
       };
       reader.readAsDataURL(file);
@@ -1165,6 +1305,7 @@ HTML_PAGE = r"""<!doctype html>
         showBanner(out.message);
         urlInput.value = '';
         refreshStatus();
+        if (galleryDetails && galleryDetails.open) loadCoverGallery();
       } catch (err) { showBanner(err.message, true); }
       finally { btn.disabled = false; }
     });
@@ -1176,6 +1317,7 @@ HTML_PAGE = r"""<!doctype html>
         if (!res.ok) throw new Error(out.error || 'Chyba mazání');
         showBanner(out.message);
         refreshStatus();
+        if (galleryDetails && galleryDetails.open) loadCoverGallery();
       } catch (err) { showBanner(err.message, true); }
     });
 
@@ -1578,6 +1720,30 @@ def _read_update_status() -> dict[str, Any]:
         data = {}
     data["running"] = running
     return data
+
+
+def _safe_cover_filename(name: str) -> str | None:
+    """Validate cached cover filename to prevent path traversal."""
+    clean = name.strip()
+    if ".." in clean or not re.fullmatch(r"[A-Za-z0-9._-]+\.png", clean):
+        return None
+    return clean
+
+
+def _current_cover_filename(runtime_dir: Path) -> str:
+    """Compute expected cache filename for the currently playing CD."""
+    st = read_json_safe(runtime_dir / "status.json")
+    disc_id = str(st.get("disc_id") or "")
+    artist = str(st.get("artist") or st.get("album") or "")
+    album = str(st.get("album") or "")
+    total = st.get("tracks_total") or 0
+    if not disc_id and not artist and not album:
+        return ""
+    if disc_id:
+        safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in disc_id)
+        return f"{safe}.png"
+    digest = hashlib.sha1(f"{artist}|{album}|{total}".encode("utf-8")).hexdigest()[:16]
+    return f"meta_{digest}.png"
 
 
 def read_env_dict(env_path: Path) -> dict[str, str]:
@@ -2018,6 +2184,48 @@ class WebConfigServer:
                     self._send_json({"service": svc, "logs": logs})
                     return
 
+                if self.path == "/api/cache/list":
+                    app_dir = parent.env_path.parent
+                    cache_dir = app_dir / "cover_cache"
+                    current_name = _current_cover_filename(get_runtime_dir(app_dir))
+                    items: list[dict[str, Any]] = []
+                    if cache_dir.is_dir():
+                        files = sorted(
+                            (p for p in cache_dir.glob("*.png") if p.is_file()),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        for p in files:
+                            st = p.stat()
+                            items.append({
+                                "filename": p.name,
+                                "label": p.stem,
+                                "size": st.st_size,
+                                "mtime": int(st.st_mtime),
+                                "is_current": bool(current_name and p.name == current_name),
+                            })
+                    self._send_json({"items": items})
+                    return
+
+                if self.path.startswith("/api/cache/image/"):
+                    raw_name = self.path[len("/api/cache/image/"):].split("?", 1)[0]
+                    safe_name = _safe_cover_filename(unquote(raw_name))
+                    if not safe_name:
+                        self._send_json({"error": "Neplatný název souboru."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    img_path = parent.env_path.parent / "cover_cache" / safe_name
+                    if not img_path.is_file():
+                        self._send_json({"error": "Obal nenalezen."}, HTTPStatus.NOT_FOUND)
+                        return
+                    png = img_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
+
                 if self.path.startswith("/api/preview.png"):
                     if parent.get_preview_png is None:
                         self._send_json({"error": "Preview unavailable"}, HTTPStatus.NOT_FOUND)
@@ -2153,6 +2361,22 @@ class WebConfigServer:
                         "ok": True,
                         "message": f"Vlastní obal uložen ({filename}).",
                     })
+                    return
+
+                if self.path == "/api/cache/delete":
+                    safe_name = _safe_cover_filename(str(data.get("filename") or ""))
+                    if not safe_name:
+                        self._send_json({"error": "Neplatný název souboru."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    img_path = parent.env_path.parent / "cover_cache" / safe_name
+                    deleted = False
+                    if img_path.is_file():
+                        img_path.unlink()
+                        deleted = True
+                    ipc_port = parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091"))
+                    send_oled_event("reload_cover", port=ipc_port)
+                    msg = f"Obal '{safe_name}' byl smazán." if deleted else f"Obal '{safe_name}' nebyl nalezen."
+                    self._send_json({"ok": True, "deleted": deleted, "message": msg})
                     return
 
                 if self.path == "/api/cache/delete_current":
