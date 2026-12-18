@@ -1882,7 +1882,7 @@ class OledDaemon:
 
             raw_msg = self.first_boot_message
             if not raw_msg and self._first_boot_preview_active:
-                raw_msg = "Pro mámu|Krásný poslech!"
+                raw_msg = "Vítejte!|Krásný poslech!"
             max_w = WIDTH - 14
             # Prefer larger bold font if message fits in 1-2 lines without heavy truncation
             raw_segments = [s.strip() for s in raw_msg.split("|") if s.strip()]
