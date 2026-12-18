@@ -19,6 +19,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+import urllib.error
 import urllib.request
 from urllib.parse import urlparse, urlunparse
 
@@ -328,7 +329,8 @@ DASHBOARD_HTML = r"""<!doctype html>
           nocoverBtn.classList.toggle('active', s.cover_enabled === false);
           nocoverBtn.textContent = s.cover_enabled === false ? 'Bez obalu (zobrazit obal)' : 'Bez obalu (CD fallback)';
         }
-        meta.textContent = `Stav: ${s.offline ? 'OFFLINE' : s.state} · Skladba: ${s.track_number}/${s.tracks_total} ${s.track_title} · Repeat: CD=${s.repeat_disc}, TRK=${s.repeat_track} · Hlasitost: ${s.volume}%${s.muted ? ' (mute)' : ''}${s.c2_frames ? ' · C2=' + s.c2_frames : ''}${s.error ? ' · ERR=' + s.error : ''}`;
+        const prefix = s.remote_target ? `[Vzdálený: ${s.remote_target}] · ` : '';
+        meta.textContent = `${prefix}Stav: ${s.offline ? 'OFFLINE' : s.state} · Skladba: ${s.track_number}/${s.tracks_total} ${s.track_title} · Repeat: CD=${s.repeat_disc}, TRK=${s.repeat_track} · Hlasitost: ${s.volume}%${s.muted ? ' (mute)' : ''}${s.c2_frames ? ' · C2=' + s.c2_frames : ''}${s.error ? ' · ERR=' + s.error : ''}`;
         if (!draggingSeek) {
           seekSlider.max = Math.max(1, s.duration || 1);
           seekSlider.value = Math.min(s.elapsed || 0, seekSlider.max);
@@ -615,6 +617,29 @@ def send_ipc_ir(action: str, sim: SimulatorState) -> None:
         sock.close()
 
 
+def _proxy_remote_json(
+    url: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Forward GET/POST JSON request to remote cdpcore backend."""
+    data_bytes = json.dumps(payload).encode("utf-8") if method == "POST" else None
+    headers = {"Content-Type": "application/json"} if method == "POST" else {}
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else {"ok": True})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except ValueError:
+            return exc.code, {"error": raw or str(exc)}
+    except Exception as exc:
+        return 502, {"error": str(exc)}
+
+
 def make_handler(sim: SimulatorState) -> type[BaseHTTPRequestHandler]:
     class SimHandler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: Any) -> None:
@@ -653,6 +678,27 @@ def make_handler(sim: SimulatorState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(snap)
                 return
             if path == "/sim/info":
+                api_base = _get_configured_api_base(Path(__file__).resolve().parent)
+                if not _is_local_mock_api(api_base):
+                    code, remote = _proxy_remote_json(f"{api_base}/status", method="GET")
+                    if code == 200 and isinstance(remote, dict):
+                        remote["remote_target"] = api_base
+                        remote["offline"] = False
+                        self._send_json(remote)
+                    else:
+                        self._send_json({
+                            "offline": True,
+                            "remote_target": api_base,
+                            "state": "offline",
+                            "volume": 0,
+                            "muted": False,
+                            "repeat_disc": "off",
+                            "repeat_track": "off",
+                            "track_number": 0,
+                            "tracks_total": 0,
+                            "track_title": "",
+                        })
+                    return
                 self._send_json(sim.snapshot())
                 return
             if path == "/sim/oled-status":
@@ -672,6 +718,13 @@ def make_handler(sim: SimulatorState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             data = self._read_json()
+            proxy_paths = ("/play", "/pause", "/stop", "/next", "/prev", "/eject", "/volume", "/mute", "/repeat")
+            if path in proxy_paths:
+                api_base = _get_configured_api_base(Path(__file__).resolve().parent)
+                if not _is_local_mock_api(api_base):
+                    code, remote = _proxy_remote_json(f"{api_base}{path}", method="POST", payload=data)
+                    self._send_json(remote, HTTPStatus(code))
+                    return
             if path == "/play":
                 with sim.lock:
                     sim.state = "playing"
