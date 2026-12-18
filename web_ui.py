@@ -460,6 +460,18 @@ HTML_PAGE = r"""<!doctype html>
       opacity: 0.75;
     }
 
+    .cover-actions {
+      display: flex;
+      gap: 0.35rem;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .cover-card button {
+      padding: 0.25rem 0.5rem;
+      font-size: 0.78rem;
+    }
+
     .diag-section {
       margin-block-start: 0.75rem;
       display: flex;
@@ -645,6 +657,7 @@ HTML_PAGE = r"""<!doctype html>
           <div class="actions" style="margin-block-start: 0.65rem;">
             <button type="button" id="refresh-gallery-btn" class="secondary">Obnovit galerii</button>
           </div>
+          <input type="file" id="replace-cover-input" accept="image/*" hidden>
           <div id="cover-gallery-grid" class="cover-gallery-grid"></div>
         </details>
       </fieldset>
@@ -1171,6 +1184,37 @@ HTML_PAGE = r"""<!doctype html>
 
     const galleryDetails = document.getElementById('cover-gallery-details');
     const galleryGrid = document.getElementById('cover-gallery-grid');
+    const replaceCoverInput = document.getElementById('replace-cover-input');
+    let replaceTargetFilename = '';
+
+    if (replaceCoverInput) {
+      replaceCoverInput.addEventListener('change', () => {
+        const file = replaceCoverInput.files && replaceCoverInput.files[0];
+        const targetName = replaceTargetFilename;
+        if (!file || !targetName) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const res = await fetch('/api/cache/upload', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ filename: targetName, image_base64: reader.result }),
+            });
+            const out = await res.json();
+            if (!res.ok) throw new Error(out.error || 'Chyba nahrazení obalu');
+            showBanner(out.message);
+            await loadCoverGallery();
+            refreshStatus();
+          } catch (err) {
+            showBanner(err.message, true);
+          } finally {
+            replaceCoverInput.value = '';
+            replaceTargetFilename = '';
+          }
+        };
+        reader.readAsDataURL(file);
+      });
+    }
 
     async function loadCoverGallery() {
       if (!galleryGrid) return;
@@ -1210,6 +1254,19 @@ HTML_PAGE = r"""<!doctype html>
           meta.className = 'cover-meta';
           meta.textContent = `${item.size} B`;
 
+          const actions = document.createElement('div');
+          actions.className = 'cover-actions';
+
+          const replaceBtn = document.createElement('button');
+          replaceBtn.type = 'button';
+          replaceBtn.textContent = 'Nahradit';
+          replaceBtn.addEventListener('click', () => {
+            if (!replaceCoverInput) return;
+            replaceTargetFilename = item.filename;
+            replaceCoverInput.value = '';
+            replaceCoverInput.click();
+          });
+
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
           delBtn.className = 'secondary';
@@ -1233,7 +1290,8 @@ HTML_PAGE = r"""<!doctype html>
             }
           });
 
-          card.append(img, name, meta, delBtn);
+          actions.append(replaceBtn, delBtn);
+          card.append(img, name, meta, actions);
           galleryGrid.appendChild(card);
         }
       } catch (err) {
@@ -2333,7 +2391,14 @@ class WebConfigServer:
                     return
 
                 if self.path == "/api/cache/upload":
-                    if parent.on_upload_cover is None:
+                    target_filename = str(data.get("filename") or "").strip()
+                    safe_target = ""
+                    if target_filename:
+                        safe_target = _safe_cover_filename(target_filename) or ""
+                        if not safe_target:
+                            self._send_json({"error": "Neplatný název souboru."}, HTTPStatus.BAD_REQUEST)
+                            return
+                    elif parent.on_upload_cover is None:
                         self._send_json({"error": "Upload není podporován."}, HTTPStatus.BAD_REQUEST)
                         return
                     image_url = str(data.get("image_url") or "").strip()
@@ -2353,6 +2418,25 @@ class WebConfigServer:
                             if "," in b64:
                                 b64 = b64.split(",", 1)[1]
                             raw_bytes = base64.b64decode(b64, validate=True)
+                        if safe_target:
+                            cache_dir = parent.env_path.parent / "cover_cache"
+                            cache_dir.mkdir(parents=True, exist_ok=True)
+                            with Image.open(BytesIO(raw_bytes)) as img:
+                                gray = ImageOps.fit(
+                                    img.convert("L"),
+                                    (36, 36),
+                                    method=Image.Resampling.LANCZOS,
+                                )
+                                gray = ImageOps.autocontrast(gray, cutoff=2)
+                                bmp = gray.convert("1", dither=Image.Dither.NONE)
+                            bmp.save(cache_dir / safe_target, format="PNG")
+                            ipc_port = parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091"))
+                            send_oled_event("reload_cover", port=ipc_port)
+                            self._send_json({
+                                "ok": True,
+                                "message": f"Obal '{safe_target}' byl nahrazen.",
+                            })
+                            return
                         filename = parent.on_upload_cover(raw_bytes)
                     except Exception as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
