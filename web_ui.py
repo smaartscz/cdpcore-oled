@@ -437,7 +437,7 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     .cover-card.current {
-      border-color: var(--accent, #2563eb);
+      border-color: #22c55e;
     }
 
     .cover-thumb {
