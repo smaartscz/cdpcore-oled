@@ -641,7 +641,6 @@ HTML_PAGE = r"""<!doctype html>
             <div class="actions" style="margin-block-start: 0.4rem;">
               <button type="button" id="clear-cache-btn">Vymazat cache</button>
               <button type="button" id="restart-svc-btn">Restartovat</button>
-              <button type="button" id="poweroff-svc-btn" class="secondary">Vypnout</button>
             </div>
           </div>
         </div>
@@ -864,6 +863,7 @@ HTML_PAGE = r"""<!doctype html>
           </select>
           <button type="button" id="display-test-btn" class="secondary">Test displeje</button>
           <a href="/api/diagnostics/report" download="cdpcore-oled-diagnostics.txt"><button type="button" id="download-diag-btn" class="secondary">Stáhnout report</button></a>
+          <button type="button" id="poweroff-svc-btn" class="secondary">Vypnout systém</button>
           <button type="button" id="refresh-diag-btn" class="secondary">Obnovit diagnostiku</button>
         </div>
         <div id="diag-content" class="diag-section" aria-live="polite">
