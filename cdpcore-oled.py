@@ -1321,6 +1321,8 @@ class OledDaemon:
         total: Any,
     ) -> Image.Image | None:
         """Return cached 1-bit cover art (memory/disk) or trigger background fetch."""
+        if self.simulate and not str(self.status_data.get("cover_url") or "").strip():
+            return None
         with self.cover_lock:
             if self.cover_key == key:
                 return self.cover_bitmap

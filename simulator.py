@@ -7,7 +7,6 @@ alongside the real cdpcore-oled.py (OLED_SIMULATE=1) and web_ui.py (port 8090).
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import signal
@@ -20,8 +19,6 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-
-from PIL import Image, ImageDraw
 
 API_PORT = 8000
 WEB_PORT = 8090
@@ -193,7 +190,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <h2>Mechanika a chyby</h2>
         <div class="btns">
           <button onclick="setSim({state:'playing', physical_disc:'audio', loading:false, error:null, offline:false, cover_enabled:true, c2_frames:0})">Audio CD</button>
-          <button onclick="setSim({cover_enabled:false, offline:false})">Bez obalu (CD fallback)</button>
+          <button id="nocover-btn" onclick="toggleCover()">Bez obalu (CD fallback)</button>
           <button onclick="setSim({state:'idle', physical_disc:'empty', loading:false, error:null, offline:false, c2_frames:0})">Prázdná</button>
           <button onclick="setSim({state:'open', physical_disc:'tray_open', loading:false, error:null, offline:false, c2_frames:0})">Otevřená</button>
           <button onclick="setSim({state:'loading', physical_disc:'not_ready', loading:true, error:null, offline:false})">Načítám</button>
@@ -229,11 +226,12 @@ DASHBOARD_HTML = r"""<!doctype html>
     const volSlider = document.getElementById('vol-slider');
     const volVal = document.getElementById('vol-val');
     const c2Btn = document.getElementById('c2-btn');
+    const nocoverBtn = document.getElementById('nocover-btn');
     const errBtn = document.getElementById('err-btn');
     const offlineBtn = document.getElementById('offline-btn');
     let draggingSeek = false;
     let draggingVol = false;
-    let curState = { c2_frames: 0, error: null, offline: false };
+    let curState = { c2_frames: 0, cover_enabled: true, error: null, offline: false };
 
     function fmt(sec) {
       sec = Math.max(0, Math.floor(sec || 0));
@@ -279,6 +277,10 @@ DASHBOARD_HTML = r"""<!doctype html>
       setSim({ offline: !curState.offline });
     }
 
+    function toggleCover() {
+      setSim({ cover_enabled: !curState.cover_enabled, offline: false });
+    }
+
     seekSlider.addEventListener('pointerdown', () => { draggingSeek = true; });
     seekSlider.addEventListener('change', () => {
       draggingSeek = false;
@@ -313,6 +315,10 @@ DASHBOARD_HTML = r"""<!doctype html>
           offlineBtn.classList.toggle('active', Boolean(s.offline));
           offlineBtn.textContent = s.offline ? 'API offline (obnovit)' : 'API offline';
         }
+        if (nocoverBtn) {
+          nocoverBtn.classList.toggle('active', s.cover_enabled === false);
+          nocoverBtn.textContent = s.cover_enabled === false ? 'Bez obalu (zobrazit obal)' : 'Bez obalu (CD fallback)';
+        }
         meta.textContent = `Stav: ${s.offline ? 'OFFLINE' : s.state} · Skladba: ${s.track_number}/${s.tracks_total} ${s.track_title} · Repeat: CD=${s.repeat_disc}, TRK=${s.repeat_track} · Hlasitost: ${s.volume}%${s.muted ? ' (mute)' : ''}${s.c2_frames ? ' · C2=' + s.c2_frames : ''}${s.error ? ' · ERR=' + s.error : ''}`;
         if (!draggingSeek) {
           seekSlider.max = Math.max(1, s.duration || 1);
@@ -336,24 +342,6 @@ DASHBOARD_HTML = r"""<!doctype html>
 </body>
 </html>
 """
-
-
-def make_synthetic_cover(preset: str) -> bytes:
-    """Generate a high-contrast synthetic 120x120 PNG cover for testing."""
-    img = Image.new("RGB", (120, 120), (18, 22, 30))
-    d = ImageDraw.Draw(img)
-    if preset == "kryl":
-        d.rectangle((6, 6, 113, 113), outline=(245, 245, 245), width=3)
-        d.polygon([(60, 20), (96, 94), (24, 94)], fill=(235, 235, 235))
-        d.ellipse((46, 56, 74, 84), fill=(18, 22, 30))
-    else:
-        d.ellipse((14, 14, 106, 106), outline=(245, 245, 245), width=4)
-        d.line((24, 84, 96, 36), fill=(245, 245, 245), width=6)
-        d.ellipse((46, 46, 74, 74), fill=(245, 245, 245))
-        d.ellipse((55, 55, 65, 65), fill=(18, 22, 30))
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
 
 
 class SimulatorState:
@@ -414,6 +402,7 @@ class SimulatorState:
                 "repeat_track": self.repeat_track,
                 "physical_disc": self.physical_disc,
                 "offline": self.offline,
+                "cover_enabled": self.cover_enabled,
             }
 
     def tick(self) -> None:
@@ -552,19 +541,8 @@ def make_handler(sim: SimulatorState) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"repeat_disc": snap["repeat_disc"], "repeat_track": snap["repeat_track"]})
                 return
             if path == "/cover":
-                with sim.lock:
-                    if not sim.cover_enabled:
-                        self.send_response(HTTPStatus.NOT_FOUND)
-                        self.end_headers()
-                        return
-                    preset = sim.preset
-                png = make_synthetic_cover(preset)
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(png)))
+                self.send_response(HTTPStatus.NOT_FOUND)
                 self.end_headers()
-                self.wfile.write(png)
                 return
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
@@ -633,6 +611,12 @@ def make_handler(sim: SimulatorState) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/sim/state":
                 sim.apply_patch(data)
+                if "cover_enabled" in data or "preset" in data:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        sock.sendto(json.dumps({"event": "reload_cover"}).encode("utf-8"), ("127.0.0.1", IPC_PORT))
+                    finally:
+                        sock.close()
                 self._send_json(sim.snapshot())
                 return
             if path == "/sim/ir":
