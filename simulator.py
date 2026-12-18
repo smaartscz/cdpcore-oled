@@ -192,16 +192,16 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="card">
         <h2>Mechanika a chyby</h2>
         <div class="btns">
-          <button onclick="setSim({state:'playing', physical_disc:'audio', loading:false, error:null, offline:false, cover_enabled:true})">Audio CD</button>
+          <button onclick="setSim({state:'playing', physical_disc:'audio', loading:false, error:null, offline:false, cover_enabled:true, c2_frames:0})">Audio CD</button>
           <button onclick="setSim({cover_enabled:false, offline:false})">Bez obalu (CD fallback)</button>
-          <button onclick="setSim({state:'idle', physical_disc:'empty', loading:false, error:null, offline:false})">Prázdná</button>
-          <button onclick="setSim({state:'open', physical_disc:'tray_open', loading:false, error:null, offline:false})">Otevřená</button>
+          <button onclick="setSim({state:'idle', physical_disc:'empty', loading:false, error:null, offline:false, c2_frames:0})">Prázdná</button>
+          <button onclick="setSim({state:'open', physical_disc:'tray_open', loading:false, error:null, offline:false, c2_frames:0})">Otevřená</button>
           <button onclick="setSim({state:'loading', physical_disc:'not_ready', loading:true, error:null, offline:false})">Načítám</button>
-          <button onclick="setSim({state:'idle', physical_disc:'non_audio', loading:false, error:null, offline:false})">Datové DVD</button>
-          <button onclick="setSim({state:'idle', physical_disc:'disconnected', loading:false, error:null, offline:false})">Odpojená mechanika</button>
-          <button onclick="setSim({c2_frames:12, error:null, offline:false})">C2 chyby (12)</button>
-          <button class="danger" onclick="setSim({error:'read_error', error_message:'Nelze přečíst sektor', offline:false})">Chyba mechaniky</button>
-          <button class="danger" onclick="setSim({offline:true})">API offline</button>
+          <button onclick="setSim({state:'idle', physical_disc:'non_audio', loading:false, error:null, offline:false, c2_frames:0})">Datové DVD</button>
+          <button onclick="setSim({state:'idle', physical_disc:'disconnected', loading:false, error:null, offline:false, c2_frames:0})">Odpojená mechanika</button>
+          <button id="c2-btn" onclick="toggleC2()">C2 chyby (12)</button>
+          <button id="err-btn" class="danger" onclick="toggleError()">Chyba mechaniky</button>
+          <button id="offline-btn" class="danger" onclick="toggleOffline()">API offline</button>
         </div>
       </div>
 
@@ -228,8 +228,12 @@ DASHBOARD_HTML = r"""<!doctype html>
     const seekVal = document.getElementById('seek-val');
     const volSlider = document.getElementById('vol-slider');
     const volVal = document.getElementById('vol-val');
+    const c2Btn = document.getElementById('c2-btn');
+    const errBtn = document.getElementById('err-btn');
+    const offlineBtn = document.getElementById('offline-btn');
     let draggingSeek = false;
     let draggingVol = false;
+    let curState = { c2_frames: 0, error: null, offline: false };
 
     function fmt(sec) {
       sec = Math.max(0, Math.floor(sec || 0));
@@ -259,6 +263,22 @@ DASHBOARD_HTML = r"""<!doctype html>
       apiPost('/sim/ir', { action });
     }
 
+    function toggleC2() {
+      setSim({ c2_frames: curState.c2_frames > 0 ? 0 : 12, error: null, offline: false });
+    }
+
+    function toggleError() {
+      if (curState.error) {
+        setSim({ error: null, error_message: null, offline: false });
+      } else {
+        setSim({ error: 'read_error', error_message: 'Nelze přečíst sektor', offline: false });
+      }
+    }
+
+    function toggleOffline() {
+      setSim({ offline: !curState.offline });
+    }
+
     seekSlider.addEventListener('pointerdown', () => { draggingSeek = true; });
     seekSlider.addEventListener('change', () => {
       draggingSeek = false;
@@ -280,7 +300,20 @@ DASHBOARD_HTML = r"""<!doctype html>
       try {
         const res = await fetch('/sim/info');
         const s = await res.json();
-        meta.textContent = `Stav: ${s.offline ? 'OFFLINE' : s.state} · Skladba: ${s.track_number}/${s.tracks_total} ${s.track_title} · Repeat: CD=${s.repeat_disc}, TRK=${s.repeat_track} · Hlasitost: ${s.volume}%${s.muted ? ' (mute)' : ''}`;
+        curState = s;
+        if (c2Btn) {
+          c2Btn.classList.toggle('active', (s.c2_frames || 0) > 0);
+          c2Btn.textContent = (s.c2_frames || 0) > 0 ? `C2 chyby: ${s.c2_frames} (vypnout)` : 'C2 chyby (12)';
+        }
+        if (errBtn) {
+          errBtn.classList.toggle('active', Boolean(s.error));
+          errBtn.textContent = s.error ? 'Chyba mechaniky (zrušit)' : 'Chyba mechaniky';
+        }
+        if (offlineBtn) {
+          offlineBtn.classList.toggle('active', Boolean(s.offline));
+          offlineBtn.textContent = s.offline ? 'API offline (obnovit)' : 'API offline';
+        }
+        meta.textContent = `Stav: ${s.offline ? 'OFFLINE' : s.state} · Skladba: ${s.track_number}/${s.tracks_total} ${s.track_title} · Repeat: CD=${s.repeat_disc}, TRK=${s.repeat_track} · Hlasitost: ${s.volume}%${s.muted ? ' (mute)' : ''}${s.c2_frames ? ' · C2=' + s.c2_frames : ''}${s.error ? ' · ERR=' + s.error : ''}`;
         if (!draggingSeek) {
           seekSlider.max = Math.max(1, s.duration || 1);
           seekSlider.value = Math.min(s.elapsed || 0, seekSlider.max);

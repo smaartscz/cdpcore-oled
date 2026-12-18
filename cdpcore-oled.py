@@ -998,6 +998,7 @@ class OledDaemon:
         self.disc_welcome_start = 0.0
         self.disc_welcome_until = 0.0
         self._last_preview_write = 0.0
+        self._preview_pending = False
         self._last_status_write = 0.0
         self._ipc_sock: socket.socket | None = None
         try:
@@ -1132,9 +1133,12 @@ class OledDaemon:
                 atomic_write_json(self.runtime_dir / "status.json", self.get_web_status())
             except OSError:
                 pass
+        if preview_dirty:
+            self._preview_pending = True
         preview_interval = 0.08 if self.simulate else (2.5 if self.render_mode == "performance" else 1.0)
-        if preview_dirty and (now - self._last_preview_write >= preview_interval):
+        if self._preview_pending and (now - self._last_preview_write >= preview_interval):
             self._last_preview_write = now
+            self._preview_pending = False
             try:
                 atomic_write_bytes(self.runtime_dir / "preview.png", self.get_preview_png())
             except OSError:
