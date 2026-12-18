@@ -48,6 +48,7 @@ ENV_KEYS = (
     "OLED_DISC_WELCOME_SEC",
     "OLED_TIME_MODE",
     "OLED_RENDER_MODE",
+    "OLED_DISPLAY_MODE",
     "OLED_NIGHT_SCHEDULE_ENABLED",
     "OLED_NIGHT_START",
     "OLED_NIGHT_END",
@@ -97,6 +98,7 @@ IR_ACTIONS = (
     ("volume_down", "Hlasitost −"),
     ("mute", "Ztlumit (Mute)"),
     ("toggle_time", "Přepnout čas (uplynulý / zbývající)"),
+    ("toggle_display_mode", "Přepnout režim displeje (Standardní / BIG MODE)"),
     ("power", "Standby displeje (Zap/Vyp)"),
 )
 
@@ -690,12 +692,21 @@ HTML_PAGE = r"""<!doctype html>
               <span class="hint">Uspí displej v pauze/bez CD (<code>0</code> = vypnuto).</span>
             </div>
           </div>
-          <div class="field">
-            <label for="OLED_RENDER_MODE">Režim vykreslování (FPS vs CPU)</label>
-            <select id="OLED_RENDER_MODE" name="OLED_RENDER_MODE">
-              <option value="quality">Quality (plynulé 30 Hz animace a scroll)</option>
-              <option value="performance">Performance (nižší zátěž CPU)</option>
-            </select>
+          <div class="row-2">
+            <div class="field">
+              <label for="OLED_RENDER_MODE">Režim vykreslování (FPS vs CPU)</label>
+              <select id="OLED_RENDER_MODE" name="OLED_RENDER_MODE">
+                <option value="quality">Quality (plynulé 30 Hz animace a scroll)</option>
+                <option value="performance">Performance (nižší zátěž CPU)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="OLED_DISPLAY_MODE">Režim zobrazení OLED</label>
+              <select id="OLED_DISPLAY_MODE" name="OLED_DISPLAY_MODE">
+                <option value="normal">Standardní (všechny detaily)</option>
+                <option value="big">BIG MODE (velký text z dálky)</option>
+              </select>
+            </div>
           </div>
         </fieldset>
 
@@ -957,6 +968,7 @@ HTML_PAGE = r"""<!doctype html>
           OLED_DISC_WELCOME_SEC: document.getElementById('OLED_DISC_WELCOME_SEC').value.trim(),
           OLED_TIME_MODE: document.getElementById('OLED_TIME_MODE').value,
           OLED_RENDER_MODE: document.getElementById('OLED_RENDER_MODE').value,
+          OLED_DISPLAY_MODE: document.getElementById('OLED_DISPLAY_MODE').value,
           OLED_NIGHT_SCHEDULE_ENABLED: document.getElementById('OLED_NIGHT_SCHEDULE_ENABLED').checked ? '1' : '0',
           OLED_NIGHT_START: document.getElementById('OLED_NIGHT_START').value,
           OLED_NIGHT_END: document.getElementById('OLED_NIGHT_END').value,
@@ -1325,6 +1337,7 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
         "OLED_DISC_WELCOME_SEC": os.environ.get("OLED_DISC_WELCOME_SEC", "4.5"),
         "OLED_TIME_MODE": os.environ.get("OLED_TIME_MODE", "elapsed"),
         "OLED_RENDER_MODE": os.environ.get("OLED_RENDER_MODE", "quality"),
+        "OLED_DISPLAY_MODE": os.environ.get("OLED_DISPLAY_MODE", "normal"),
         "OLED_NIGHT_SCHEDULE_ENABLED": os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0"),
         "OLED_NIGHT_START": os.environ.get("OLED_NIGHT_START", "22:00"),
         "OLED_NIGHT_END": os.environ.get("OLED_NIGHT_END", "07:00"),
