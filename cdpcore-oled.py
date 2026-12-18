@@ -70,6 +70,8 @@ ORBIT_STEPS = [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
 EMPTY_SAVER_INTERVAL_SEC = 20.0
 DISC_WELCOME_SEC = 4.5
 DISC_INSERT_ANIM_SEC = 3.0
+FIRST_BOOT_MARKER_NAME = ".not_first_boot"
+DEFAULT_FIRST_BOOT_DURATION_SEC = 8.0
 
 # Linux CD-ROM ioctl constants (<linux/cdrom.h>)
 CDROM_DRIVE_STATUS = 0x5326
@@ -354,6 +356,73 @@ def format_repeat_indicator(repeat_disc: str, repeat_track: str) -> tuple[str, s
     if repeat_track == "once":
         return ("track", "1×", "SKLADBA (1×)")
     return None
+
+
+def draw_pixel_heart(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
+    """Draw a crisp 9x7 symmetric monochrome pixel-art heart centered at (cx, cy)."""
+    pattern = (
+        ".##...##.",
+        "####.####",
+        "#########",
+        ".#######.",
+        "..#####..",
+        "...###...",
+        "....#....",
+    )
+    x0 = cx - 4
+    y0 = cy - 3
+    for ry, row in enumerate(pattern):
+        for rx, ch in enumerate(row):
+            if ch == "#":
+                draw.point((x0 + rx, y0 + ry), fill="white")
+
+
+def wrap_oled_lines(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+    max_lines: int = 3,
+) -> list[str]:
+    """Split text on '|' and word-wrap segments to fit max_width."""
+    lines: list[str] = []
+    truncated = False
+    segments = [seg.strip() for seg in text.split("|")]
+    for seg in segments:
+        if not seg:
+            continue
+        words = seg.split()
+        cur = ""
+        for word in words:
+            candidate = f"{cur} {word}".strip() if cur else word
+            tw, _ = text_size(draw, candidate, font)
+            if tw <= max_width or not cur:
+                cur = candidate
+            else:
+                lines.append(cur)
+                cur = word
+                if len(lines) >= max_lines:
+                    truncated = True
+                    cur = ""
+                    break
+        if truncated:
+            break
+        if cur:
+            lines.append(cur)
+            if len(lines) >= max_lines:
+                break
+    if not lines:
+        return []
+    result = lines[:max_lines]
+    # Ensure individual lines fit within max_width (truncate with ellipsis if needed)
+    for idx, line in enumerate(result):
+        tw, _ = text_size(draw, line, font)
+        if tw > max_width or (idx == len(result) - 1 and truncated):
+            trimmed = line
+            while trimmed and text_size(draw, f"{trimmed}…", font)[0] > max_width:
+                trimmed = trimmed[:-1].rstrip()
+            result[idx] = f"{trimmed}…" if trimmed else "…"
+    return result
 
 
 def draw_repeat_icon(draw: ImageDraw.ImageDraw, x: int, y: int) -> int:
@@ -893,6 +962,15 @@ class OledDaemon:
             0.0,
             float(os.environ.get("OLED_DISC_WELCOME_SEC", str(DISC_WELCOME_SEC))),
         )
+        self.first_boot_message = os.environ.get("OLED_FIRST_BOOT_MESSAGE", "").strip()
+        try:
+            raw_fb_dur = float(
+                os.environ.get("OLED_FIRST_BOOT_DURATION_SEC", str(int(DEFAULT_FIRST_BOOT_DURATION_SEC)))
+            )
+        except ValueError:
+            raw_fb_dur = DEFAULT_FIRST_BOOT_DURATION_SEC
+        self.first_boot_duration_sec = max(2.0, min(30.0, raw_fb_dur))
+        self.first_boot_marker_path = self.app_dir / FIRST_BOOT_MARKER_NAME
         raw_time_mode = os.environ.get("OLED_TIME_MODE", "elapsed").strip().lower()
         self.time_display_mode = "remaining" if raw_time_mode == "remaining" else "elapsed"
         raw_render_mode = os.environ.get("OLED_RENDER_MODE", "quality").strip().lower()
@@ -998,6 +1076,9 @@ class OledDaemon:
         self._last_welcome_disc: tuple[Any, ...] | None = None
         self.disc_welcome_start = 0.0
         self.disc_welcome_until = 0.0
+        self.first_boot_greeting_start = 0.0
+        self.first_boot_greeting_until = 0.0
+        self._first_boot_preview_active = False
         self._last_preview_write = 0.0
         self._preview_pending = False
         self._last_status_write = 0.0
@@ -1055,6 +1136,12 @@ class OledDaemon:
                 elif screen == "pattern":
                     self.demo_screen_until = 0.0
                     self.display_test_until = now_ts + dur
+                elif screen == "first_boot":
+                    self.display_test_until = 0.0
+                    self.demo_screen_until = 0.0
+                    self.first_boot_greeting_start = now_ts
+                    self.first_boot_greeting_until = now_ts + dur
+                    self._first_boot_preview_active = True
                 elif screen == "welcome":
                     self.display_test_until = 0.0
                     self.demo_screen_mode = "playing"
@@ -1182,6 +1269,13 @@ class OledDaemon:
                 self.disc_welcome_sec = max(0.0, float(cfg["OLED_DISC_WELCOME_SEC"]))
                 if self.disc_welcome_sec == 0.0:
                     self.disc_welcome_until = 0.0
+            except ValueError:
+                pass
+        if "OLED_FIRST_BOOT_MESSAGE" in cfg:
+            self.first_boot_message = str(cfg["OLED_FIRST_BOOT_MESSAGE"]).strip()
+        if "OLED_FIRST_BOOT_DURATION_SEC" in cfg:
+            try:
+                self.first_boot_duration_sec = max(2.0, min(30.0, float(cfg["OLED_FIRST_BOOT_DURATION_SEC"])))
             except ValueError:
                 pass
         if "OLED_TIME_MODE" in cfg:
@@ -1606,6 +1700,15 @@ class OledDaemon:
 
         base_contrast = self._active_contrast(now)
 
+        if now < self.first_boot_greeting_until:
+            if self.is_asleep:
+                self._wake_display()
+            self._target_contrast = base_contrast
+            self.is_dimmed = False
+            self.last_playback_activity = now
+            self.idle_since = None
+            return
+
         if mode not in INACTIVE_STATES:
             if self.is_asleep:
                 self._wake_display()
@@ -1768,6 +1871,55 @@ class OledDaemon:
                 draw.line((WIDTH - 1, 0, 0, HEIGHT - 1), fill="white")
                 draw.rectangle((28, 22, WIDTH - 29, HEIGHT - 23), outline="white", fill="black")
                 draw_centered_text(draw, "OK", 26, self.font_11_bold, WIDTH // 2)
+            return
+
+        if now < self.first_boot_greeting_until:
+            draw.rounded_rectangle((3, 3, WIDTH - 4, HEIGHT - 4), radius=4, outline="white", fill="black")
+            cx = WIDTH // 2
+            draw.line((18, 11, cx - 9, 11), fill="white")
+            draw.line((cx + 9, 11, WIDTH - 19, 11), fill="white")
+            draw_pixel_heart(draw, cx, 11)
+
+            raw_msg = self.first_boot_message
+            if not raw_msg and self._first_boot_preview_active:
+                raw_msg = "Pro mámu|Krásný poslech!"
+            max_w = WIDTH - 14
+            # Prefer larger bold font if message fits in 1-2 lines without heavy truncation
+            raw_segments = [s.strip() for s in raw_msg.split("|") if s.strip()]
+            use_large = len(raw_segments) <= 2
+            if use_large:
+                test_lines = wrap_oled_lines(draw, raw_msg, self.font_14_bold, max_w, max_lines=2)
+                # Fall back to smaller font if 14pt couldn't hold the full words cleanly
+                joined_orig = " ".join(raw_segments)
+                if len(test_lines) == 0 or any(ln.endswith("…") for ln in test_lines) or (
+                    sum(len(ln) for ln in test_lines) + max(0, len(test_lines) - 1) < len(joined_orig) - 1
+                ):
+                    use_large = False
+            if use_large:
+                msg_font = self.font_14_bold
+                lines = wrap_oled_lines(draw, raw_msg, msg_font, max_w, max_lines=2)
+                line_h = 16
+            else:
+                msg_font = self.font_11_bold
+                lines = wrap_oled_lines(draw, raw_msg, msg_font, max_w, max_lines=3)
+                line_h = 12
+
+            area_top = 18
+            area_bot = 53
+            total_h = len(lines) * line_h
+            start_y = area_top + max(0, (area_bot - area_top - total_h) // 2)
+            for idx, line in enumerate(lines):
+                draw_centered_text(draw, line, start_y + idx * line_h, msg_font, cx)
+
+            total_dur = max(0.1, self.first_boot_greeting_until - self.first_boot_greeting_start)
+            rem_ratio = max(0.0, min(1.0, (self.first_boot_greeting_until - now) / total_dur))
+            bar_x0 = 12
+            bar_x1 = WIDTH - 13
+            bar_y = 56
+            draw.line((bar_x0, bar_y, bar_x1, bar_y), fill="black")
+            fill_x = bar_x0 + int(round((bar_x1 - bar_x0) * rem_ratio))
+            if fill_x > bar_x0:
+                draw.rectangle((bar_x0, bar_y - 1, fill_x, bar_y), fill="white")
             return
 
         is_big = self.display_mode == "big"
@@ -2287,6 +2439,7 @@ class OledDaemon:
             or now < self.volume_overlay_until
             or now < self.repeat_overlay_until
             or now < self.display_test_until
+            or now < self.first_boot_greeting_until
             or mode in ("inserting", "paused")
             or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
         ):
@@ -2304,6 +2457,19 @@ class OledDaemon:
         signal.signal(signal.SIGTERM, self.request_shutdown)
         signal.signal(signal.SIGINT, self.request_shutdown)
         self._start_api_poller()
+
+        if self.first_boot_message and not self.first_boot_marker_path.exists():
+            now_ts = time.monotonic()
+            self.first_boot_greeting_start = now_ts
+            self.first_boot_greeting_until = now_ts + self.first_boot_duration_sec
+            self._first_boot_preview_active = False
+            try:
+                self.first_boot_marker_path.write_text(
+                    datetime.now().isoformat(timespec="seconds") + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
 
         while not self.shutdown_requested:
             now = time.monotonic()
