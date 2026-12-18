@@ -53,6 +53,8 @@ ENV_KEYS = (
     "OLED_TIME_MODE",
     "OLED_RENDER_MODE",
     "OLED_DISPLAY_MODE",
+    "OLED_FIRST_BOOT_MESSAGE",
+    "OLED_FIRST_BOOT_DURATION_SEC",
     "OLED_NIGHT_SCHEDULE_ENABLED",
     "OLED_NIGHT_START",
     "OLED_NIGHT_END",
@@ -74,6 +76,7 @@ MANAGED_SERVICES = (
 DEMO_SCREENS = (
     ("pattern", "Testovací vzor (128×64)"),
     ("playing", "Přehrávání"),
+    ("first_boot", "Uvítací věnování (první boot)"),
     ("welcome", "Uvítací karta CD"),
     ("paused", "Pauza"),
     ("skip_next", "Další skladba (Skip)"),
@@ -840,6 +843,24 @@ HTML_PAGE = r"""<!doctype html>
         </fieldset>
 
         <fieldset>
+          <legend>Uvítací věnování (první boot)</legend>
+          <div class="field">
+            <label for="OLED_FIRST_BOOT_MESSAGE">Text věnování</label>
+            <input type="text" id="OLED_FIRST_BOOT_MESSAGE" name="OLED_FIRST_BOOT_MESSAGE" maxlength="120" placeholder="Např. Pro mámu|Krásný poslech!">
+            <span class="hint">Oddělovač <code>|</code> zalomí nový řádek. Prázdné pole = vypnuto.</span>
+          </div>
+          <div class="field">
+            <label for="OLED_FIRST_BOOT_DURATION_SEC">Doba zobrazení (s)</label>
+            <input type="number" id="OLED_FIRST_BOOT_DURATION_SEC" name="OLED_FIRST_BOOT_DURATION_SEC" min="2" max="30" step="1" required>
+          </div>
+          <div class="hint" id="first-boot-status" style="margin-bottom: 10px;">Stav: načítám…</div>
+          <div class="actions">
+            <button type="button" id="preview-first-boot-btn" class="secondary">Zobrazit náhled na OLED</button>
+            <button type="button" id="reset-first-boot-btn" class="secondary">Připravit na další boot</button>
+          </div>
+        </fieldset>
+
+        <fieldset>
           <legend>Obaly alb (Discogs)</legend>
           <div class="field">
             <label for="DISCOGS_TOKEN">Discogs Token (volitelné)</label>
@@ -1075,6 +1096,7 @@ HTML_PAGE = r"""<!doctype html>
         }
         contrastVal.textContent = contrastInput.value;
         updatePlayerLink(cfg.CDPCORE_API_URL || '');
+        updateFirstBootStatus(Boolean(data.first_boot_done));
 
         for (const [path, name] of (data.input_devices || [])) {
           const opt = document.createElement('option');
@@ -1123,6 +1145,8 @@ HTML_PAGE = r"""<!doctype html>
           OLED_TIME_MODE: document.getElementById('OLED_TIME_MODE').value,
           OLED_RENDER_MODE: document.getElementById('OLED_RENDER_MODE').value,
           OLED_DISPLAY_MODE: document.getElementById('OLED_DISPLAY_MODE').value,
+          OLED_FIRST_BOOT_MESSAGE: document.getElementById('OLED_FIRST_BOOT_MESSAGE').value.trim(),
+          OLED_FIRST_BOOT_DURATION_SEC: document.getElementById('OLED_FIRST_BOOT_DURATION_SEC').value.trim(),
           OLED_NIGHT_SCHEDULE_ENABLED: document.getElementById('OLED_NIGHT_SCHEDULE_ENABLED').checked ? '1' : '0',
           OLED_NIGHT_START: document.getElementById('OLED_NIGHT_START').value,
           OLED_NIGHT_END: document.getElementById('OLED_NIGHT_END').value,
@@ -1461,6 +1485,41 @@ HTML_PAGE = r"""<!doctype html>
         const res = await fetch('/api/service/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const out = await res.json();
         if (!res.ok) throw new Error(out.error || 'Chyba');
+        showBanner(out.message);
+      } catch (err) { showBanner(err.message, true); }
+    });
+
+    function updateFirstBootStatus(done) {
+      const el = document.getElementById('first-boot-status');
+      if (!el) return;
+      el.textContent = done
+        ? 'Stav: Již zobrazeno (.not_first_boot existuje)'
+        : 'Stav: Připraveno na první boot (.not_first_boot neexistuje)';
+    }
+
+    document.getElementById('preview-first-boot-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/display/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ screen: 'first_boot', duration: 5 }),
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba');
+        showBanner(out.message);
+      } catch (err) { showBanner(err.message, true); }
+    });
+
+    document.getElementById('reset-first-boot-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/first_boot/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Chyba');
+        updateFirstBootStatus(Boolean(out.first_boot_done));
         showBanner(out.message);
       } catch (err) { showBanner(err.message, true); }
     });
@@ -1946,6 +2005,8 @@ def read_env_dict(env_path: Path) -> dict[str, str]:
         "OLED_TIME_MODE": os.environ.get("OLED_TIME_MODE", "elapsed"),
         "OLED_RENDER_MODE": os.environ.get("OLED_RENDER_MODE", "quality"),
         "OLED_DISPLAY_MODE": os.environ.get("OLED_DISPLAY_MODE", "normal"),
+        "OLED_FIRST_BOOT_MESSAGE": os.environ.get("OLED_FIRST_BOOT_MESSAGE", ""),
+        "OLED_FIRST_BOOT_DURATION_SEC": os.environ.get("OLED_FIRST_BOOT_DURATION_SEC", "8"),
         "OLED_NIGHT_SCHEDULE_ENABLED": os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0"),
         "OLED_NIGHT_START": os.environ.get("OLED_NIGHT_START", "22:00"),
         "OLED_NIGHT_END": os.environ.get("OLED_NIGHT_END", "07:00"),
@@ -2237,6 +2298,7 @@ class WebConfigServer:
                         "input_devices": list_input_devices(),
                         "ir_keymap": keymap,
                         "ir_actions": list(IR_ACTIONS),
+                        "first_boot_done": (parent.env_path.parent / ".not_first_boot").exists(),
                     })
                     return
 
@@ -2462,6 +2524,15 @@ class WebConfigServer:
                     for key in ENV_KEYS:
                         if key in data and data[key] is not None:
                             cfg[key] = str(data[key]).strip()
+                    if "OLED_FIRST_BOOT_MESSAGE" in cfg:
+                        raw_msg = cfg["OLED_FIRST_BOOT_MESSAGE"].replace("\r", "").replace("\n", "|").strip()
+                        cfg["OLED_FIRST_BOOT_MESSAGE"] = raw_msg[:120]
+                    if "OLED_FIRST_BOOT_DURATION_SEC" in cfg:
+                        try:
+                            dur_val = max(2.0, min(30.0, float(cfg["OLED_FIRST_BOOT_DURATION_SEC"])))
+                        except ValueError:
+                            dur_val = 8.0
+                        cfg["OLED_FIRST_BOOT_DURATION_SEC"] = str(int(dur_val)) if dur_val.is_integer() else f"{dur_val:g}"
                     write_env_dict(parent.env_path, cfg)
                     parent.on_config_saved(cfg)
 
@@ -2498,6 +2569,15 @@ class WebConfigServer:
                             if key in cfg_in and cfg_in[key] is not None:
                                 cfg[key] = str(cfg_in[key]).strip()
                                 cfg_count += 1
+                        if "OLED_FIRST_BOOT_MESSAGE" in cfg:
+                            raw_msg = cfg["OLED_FIRST_BOOT_MESSAGE"].replace("\r", "").replace("\n", "|").strip()
+                            cfg["OLED_FIRST_BOOT_MESSAGE"] = raw_msg[:120]
+                        if "OLED_FIRST_BOOT_DURATION_SEC" in cfg:
+                            try:
+                                dur_val = max(2.0, min(30.0, float(cfg["OLED_FIRST_BOOT_DURATION_SEC"])))
+                            except ValueError:
+                                dur_val = 8.0
+                            cfg["OLED_FIRST_BOOT_DURATION_SEC"] = str(int(dur_val)) if dur_val.is_integer() else f"{dur_val:g}"
                         write_env_dict(parent.env_path, cfg)
                         parent.on_config_saved(cfg)
                     if km_in is not None:
@@ -2700,18 +2780,37 @@ class WebConfigServer:
                     })
                     return
 
+                if self.path == "/api/first_boot/reset":
+                    marker = parent.env_path.parent / ".not_first_boot"
+                    try:
+                        marker.unlink(missing_ok=True)
+                    except OSError as exc:
+                        self._send_json({"error": f"Nepodařilo se smazat .not_first_boot: {exc}"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json({
+                        "ok": True,
+                        "first_boot_done": False,
+                        "message": "Soubor .not_first_boot byl smazán. Věnování se zobrazí při příštím spuštění.",
+                    })
+                    return
+
                 if self.path == "/api/display/test":
                     screen = str(data.get("screen") or "pattern").strip()
                     valid_screens = {s[0] for s in DEMO_SCREENS}
                     if screen not in valid_screens:
                         self._send_json({"error": "Neplatná obrazovka testu."}, HTTPStatus.BAD_REQUEST)
                         return
+                    try:
+                        duration = max(2.0, min(15.0, float(data.get("duration", 4.0))))
+                    except (TypeError, ValueError):
+                        duration = 4.0
                     send_oled_event(
                         "display_test",
-                        {"screen": screen, "duration": 4.0},
+                        {"screen": screen, "duration": duration},
                         port=parent.ipc_port if hasattr(parent, "ipc_port") else int(os.environ.get("OLED_IPC_PORT", "8091")),
                     )
-                    self._send_json({"ok": True, "message": f"Test displeje spuštěn: {screen} (4 s)."})
+                    dur_label = int(duration) if duration.is_integer() else f"{duration:g}"
+                    self._send_json({"ok": True, "message": f"Test displeje spuštěn: {screen} ({dur_label} s)."})
                     return
 
                 if self.path == "/api/system/update":

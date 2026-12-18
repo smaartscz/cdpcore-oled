@@ -9,5 +9,6 @@ __pycache__/
 .pytest_cache/
 cover_cache/
 ir_keymap.json
+.not_first_boot
 cdpcore-oled.md
 zmeny.md
