@@ -611,11 +611,38 @@ HTML_PAGE = r"""<!doctype html>
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .header-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .player-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.4rem 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      text-decoration: none;
+      color: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    .player-link:hover {
+      border-color: var(--accent, #2563eb);
+    }
   </style>
 </head>
 <body>
   <main>
-    <h1>CDPcore OLED</h1>
+    <div class="header-row">
+      <h1>CDPcore OLED</h1>
+      <a id="player-webui-link" class="player-link" href="#" target="_blank" rel="noopener">Otevřít přehrávač ↗</a>
+    </div>
     <p class="subtitle">Ovládání, živý náhled a konfigurace displeje a IR přijímače.</p>
 
     <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
@@ -1011,6 +1038,25 @@ HTML_PAGE = r"""<!doctype html>
       return row;
     }
 
+    function updatePlayerLink(apiUrl) {
+      const link = document.getElementById('player-webui-link');
+      if (!link) return;
+      let target = `${window.location.protocol}//${window.location.hostname}:8000/`;
+      if (apiUrl) {
+        try {
+          const parsed = new URL(apiUrl);
+          if (parsed.hostname && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
+            target = `${parsed.protocol}//${parsed.host}/`;
+          } else if (parsed.port) {
+            target = `${window.location.protocol}//${window.location.hostname}:${parsed.port}/`;
+          }
+        } catch (_) {}
+      }
+      link.href = target;
+    }
+
+    updatePlayerLink('');
+
     async function loadInitial() {
       try {
         const res = await fetch('/api/config');
@@ -1028,6 +1074,7 @@ HTML_PAGE = r"""<!doctype html>
           }
         }
         contrastVal.textContent = contrastInput.value;
+        updatePlayerLink(cfg.CDPCORE_API_URL || '');
 
         for (const [path, name] of (data.input_devices || [])) {
           const opt = document.createElement('option');
@@ -1094,6 +1141,7 @@ HTML_PAGE = r"""<!doctype html>
         });
         const out = await res.json();
         if (!res.ok) throw new Error(out.error || 'Chyba ukládání');
+        updatePlayerLink(payload.CDPCORE_API_URL || '');
         showBanner(out.message || 'Nastavení uloženo.');
       } catch (err) {
         showBanner(err.message, true);
