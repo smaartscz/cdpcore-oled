@@ -1268,6 +1268,7 @@ class OledDaemon:
 
         self.last_api_poll = 0.0
         self.api_ok = False
+        self._has_connected_once = False
         self.connecting_since: float | None = None
         self.status_data: dict[str, Any] = {}
         self._api_polling = False
@@ -1779,6 +1780,7 @@ class OledDaemon:
             if isinstance(data, dict):
                 self.status_data = data
                 self.api_ok = True
+                self._has_connected_once = True
                 raw_vol = data.get("volume")
                 if raw_vol is not None:
                     vol = max(0, min(100, int(round(float(raw_vol)))))
@@ -2325,6 +2327,19 @@ class OledDaemon:
             return
 
         if mode == "connecting":
+            if not self._has_connected_once and now >= self.demo_screen_until:
+                draw.rounded_rectangle((8, 9, 120, 55), radius=6, outline="white", fill="black")
+                full_text = "Nabíhám..."
+                dots = "." * (1 + int(now * 2) % 3)
+                bbox = draw.textbbox((0, 0), full_text, font=self.font_16_bold)
+                tw = bbox[2] - bbox[0]
+                th = bbox[3] - bbox[1]
+                cx = (8 + 120) // 2
+                cy = (9 + 55) // 2
+                tx = cx - tw // 2 - bbox[0]
+                ty = cy - th // 2 - bbox[1]
+                draw.text((tx, ty), f"Nabíhám{dots}", font=self.font_16_bold, fill="white")
+                return
             cx = WIDTH // 2 + ox
             if is_big:
                 draw_centered_text(draw, "SPOJOVÁNÍ", y0 + 19, self.font_16_bold, cx)

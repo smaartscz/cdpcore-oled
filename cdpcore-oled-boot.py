@@ -52,9 +52,8 @@ def load_font(filename: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.Im
         return ImageFont.load_default()
 
 
-def draw_splash(device: sh1106, font: ImageFont.ImageFont) -> None:
-    """Render rounded frame (8, 9, 120, 55) with centered 'Ahoj' text."""
-    text = "Ahoj"
+def draw_splash(device: sh1106, font: ImageFont.ImageFont, text: str) -> None:
+    """Render rounded frame (8, 9, 120, 55) with centered text."""
     with canvas(device) as draw:
         draw.rounded_rectangle((8, 9, 120, 55), radius=6, outline="white", fill="black")
         bbox = draw.textbbox((0, 0), text, font=font)
@@ -93,18 +92,19 @@ def main() -> int:
 
     serial = i2c(port=i2c_port, address=i2c_addr)
     device = sh1106(serial, width=128, height=64)
-    font_26 = load_font("DejaVuSans-Bold.ttf", 26)
+    font_welcome = load_font("DejaVuSans-Bold.ttf", 22)
+    font_booting = load_font("DejaVuSans-Bold.ttf", 16)
 
     device.contrast(0)
     device.show()
-    draw_splash(device, font_26)
+    draw_splash(device, font_welcome, "Vítejte")
 
     animate_contrast(device, 0, MAX_CONTRAST, FADE_IN_SEC)
     time.sleep(HOLD_SEC)
     animate_contrast(device, MAX_CONTRAST, 0, FADE_OUT_SEC)
 
-    device.clear()
-    device.contrast(default_contrast)
+    draw_splash(device, font_booting, "Nabíhám...")
+    animate_contrast(device, 0, default_contrast, 0.3)
     return 0
 
 
