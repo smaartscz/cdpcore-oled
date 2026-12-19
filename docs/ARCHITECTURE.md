@@ -1,22 +1,23 @@
 # Technická dokumentace `cdpcore-oled`
 
-Tento dokument popisuje kompletní architekturu, meziprocesovou komunikaci, vykreslování OLED displeje, IR ovládání, WebGUI i automatické testy projektu **cdpcore-oled**.
+Tento dokument popisuje architekturu služeb, meziprocesovou komunikaci, vykreslování OLED displeje (včetně *BIG MODE* a retro *VU METR*), IR ovládání, bezpečný updater, PC simulátor i CI kontrolu projektu **cdpcore-oled**.
 
 ---
 
 ## 1. Architektura služeb (`systemd`)
 
-Projekt je rozdělen do čtyř samostatných `systemd` jednotek v adresáři `systemd/`:
+Projekt je rozdělen do pěti `systemd` jednotek v adresáři `systemd/`:
 
 | Jednotka | Skript | Typ | Účel |
 | :--- | :--- | :--- | :--- |
-| `cdpcore-oled-boot.service` | `cdpcore-oled-boot.py` | `oneshot` | Jednorázová úvodní animace `Ahoj` při startu systému (25 FPS fade-in/out). |
-| `cdpcore-oled.service` | `cdpcore-oled.py` | `simple` | Hlavní OLED démon – obsluha SH1106 přes I2C, animace, burn-in ochrana, `cover_cache/` a polling CDPcore API. |
+| `cdpcore-oled-boot.service` | `cdpcore-oled-boot.py` | `oneshot` | Boot splash: zobrazí **`Vítejte`** (fade-in/hold/fade-out) a poté **`Nabíhám...`** bez vymazání obrazovky pro plynulé předání hlavnímu démonu. |
+| `cdpcore-oled.service` | `cdpcore-oled.py` | `simple` | Hlavní OLED démon – obsluha SH1106 přes I2C, režimy `normal`/`big`/`vu`, burn-in ochrana, `cover_cache/`, první boot věnování a polling CDPcore API. |
 | `cdpcore-oled-ir.service` | `ir_control.py` | `simple` | Čtení Linux `evdev` IR událostí, mapování tlačítek a odesílání příkazů do CDPcore API + OLED démona. |
-| `cdpcore-oled-web.service` | `web_ui.py` | `simple` | Samostatný HTTP server (`:8090`) pro WebGUI nastavení, živý náhled OLED a správu cache/IR. |
+| `cdpcore-oled-web.service` | `web_ui.py` | `simple` | Samostatný HTTP server (`:8090`) pro WebGUI nastavení, živý náhled OLED, galerii obalů, správu IR i aktualizací. |
+| `cdpcore-oled-update.service` | `cdpcore-oled-update` | `oneshot` | Bezpečná aktualizace z GitHub Releases nebo Git větví (snapshot, kontrola `requirements.txt`, restart a automatický rollback). |
 
 ### Závislosti a spouštění
-- `cdpcore-oled.service` startuje po `cdpcore-oled-boot.service` a `network.target`.
+- `cdpcore-oled.service` má `After=cdpcore-oled-boot.service` (nečeká na `network.target`), takže převezme OLED displej okamžitě po dokončení boot splashe.
 - `cdpcore-oled-ir.service` a `cdpcore-oled-web.service` mají `After=cdpcore-oled.service` a `Wants=cdpcore-oled.service`.
 - Všechny služby sdílí konfiguraci z `/opt/cdpcore-oled/.env` (`EnvironmentFile=-/opt/cdpcore-oled/.env`).
 
@@ -24,122 +25,101 @@ Projekt je rozdělen do čtyř samostatných `systemd` jednotek v adresáři `sy
 
 ## 2. Meziprocesová komunikace (`runtime_ipc.py`)
 
-Oddělené služby komunikují bez zatěžování SD karty dvěma kanály:
+Oddělené služby komunikují bez zbytečných zápisů na SD kartu dvěma kanály:
 
 ### A. Sdílený RAM adresář (`/run/cdpcore-oled/`)
-Na Linuxu se automaticky používá `tmpfs` v `/run/cdpcore-oled/` (v testech bez práv k `/run` záložní `.runtime/`). Zápisy probíhají atomicky přes dočasný `.tmp` soubor a `os.replace()`:
+Na Linuxu se používá `tmpfs` v `/run/cdpcore-oled/` (na Windows / v simulátoru záložní `.runtime/`). Zápisy probíhají atomicky přes dočasný `.tmp` soubor a `os.replace()`:
 
 | Soubor | Zapisuje | Čte | Obsah |
 | :--- | :--- | :--- | :--- |
-| `status.json` | `cdpcore-oled.py` (1×/s) | `web_ui.py`, `ir_control.py` | `api_ok`, `state`, `title`, `artist`, `album`, `disc_id`, `volume`, `muted`, `physical_disc`, `cd_device`, velikost `cover_cache/`. |
-| `preview.png` | `cdpcore-oled.py` (max 1×/0.4s) | `web_ui.py` | Aktuální `128×64` obraz zvětšený 3× (`384×192`, `NEAREST`). Při spánku černý snímek. |
+| `status.json` | `cdpcore-oled.py` (1×/s) | `web_ui.py`, `ir_control.py` | `api_ok`, `state`, `title`, `artist`, `album`, `disc_id`, `volume`, `muted`, `repeat_disc`, `repeat_track`, `physical_disc`, `cd_device`, velikost `cover_cache/`. |
+| `preview.png` | `cdpcore-oled.py` (max 1×/0.4s) | `web_ui.py` | Aktuální `128×64` obraz zvětšený 3× (`384×192`, `NEAREST`). Při spánku černý snímek. Řídí se `_preview_pending`, aby se neztratil poslední přechod statické obrazovky. |
 | `ir_last.json` | `ir_control.py` | `web_ui.py` | Poslední zachycený IR signál (`key_name`, `scancode`, `device`, `timestamp`). |
 
 ### B. Lokální UDP kanál (`127.0.0.1:8091`, `OLED_IPC_PORT`)
-Neblokující UDP datagramy pro okamžitou reakci OLED displeje bez čekání na polling:
+Neblokující UDP datagramy pro okamžitou reakci OLED displeje:
 
 | Zpráva (`event`) | Odesílatel | Reakce v `cdpcore-oled.py` |
 | :--- | :--- | :--- |
-| `{"event": "ir_action", "action": "power"}` | `ir_control.py` | Okamžitě přepne `manual_display_off` (standby displeje). |
-| `{"event": "ir_action", "action": "toggle_time"}` | `ir_control.py` | Okamžitě přepne zobrazení času mezi `elapsed` a `remaining`. |
+| `{"event": "ir_action", "action": "power"}` | `ir_control.py` | Přepne `manual_display_off` (standby displeje). |
+| `{"event": "ir_action", "action": "toggle_time"}` | `ir_control.py` | Přepne zobrazení času mezi `elapsed` a `remaining`. |
+| `{"event": "ir_action", "action": "toggle_display_mode"}` | `ir_control.py` | Přepne režim zobrazení displeje (`normal` ↔ `big`). |
 | `{"event": "ir_action", "action": "next"\|"prev"}` | `ir_control.py` | Spustí `0.6 s` animaci přeskočení skladby. |
-| `{"event": "ir_action", "action": "volume_up"\|"volume_down"\|"mute", ...}` | `ir_control.py` | Okamžitě zobrazí 3s overlay hlasitosti / ztlumení. |
-| `{"event": "reload_config"}` | `web_ui.py` | Znovu načte `.env` (`override=True`) a aplikuje jas, noční útlum, API URL i Discogs token. |
-| `{"event": "reload_cover"}` | `web_ui.py` | Vymaže paměťovou cache obalu (po nahrání vlastního obalu nebo promazání `cover_cache/`). |
-| `{"event": "display_test", "screen": "...", "duration": 4.0}` | `web_ui.py` | Spustí 4s testovací/demo obrazovku na OLED panelu (testovací vzor nebo libovolný ze 14 stavů z `DEMO_SCREENS`). |
+| `{"event": "ir_action", "action": "volume_up"\|"volume_down"\|"mute", ...}` | `ir_control.py` | Okamžitě zobrazí `3.0 s` overlay hlasitosti / ztlumení. |
+| `{"event": "ir_action", "action": "repeat_disc"\|"repeat_track", ...}` | `ir_control.py` | Okamžitě zobrazí `2.0 s` overlay režimu opakování (`off` / `all` / `once`). |
+| `{"event": "poweroff"}` | `ir_control.py`, `web_ui.py` | Nastaví `shutdown_requested = True` a spustí vypínací CRT animaci. |
+| `{"event": "reload_config"}` | `web_ui.py` | Znovu načte `.env` (`override=True`) a aplikuje nastavení za běhu. |
+| `{"event": "reload_cover"}` | `web_ui.py` | Vymaže paměťovou cache obalu po nahrání, nahrazení nebo smazání obalu. |
+| `{"event": "display_test", "screen": "...", "duration": 4.0}` | `web_ui.py` | Spustí testovací/demo obrazovku (libovolnou z 18 obrazovek v `DEMO_SCREENS`, volitelná délka `2–15 s`). |
 
 ---
 
 ## 3. OLED displej (`cdpcore-oled.py`)
 
-### Jak funguje vykreslování displeje a komunikace I2C
-1. **Zdrojový 1-bitový snímek (Pillow):** Každý snímek se kreslí v paměti do černobílého plátna `Image.new("1", (128, 64), 0)` pomocí knihovny Pillow (`ImageDraw`), s předkreslenými bitmapami fontů (`_TEXT_BMP_CACHE`) a rolujících textů (`_SCROLL_CACHE`).
-2. **Rozdělení SH1106 do 8 stránek:** Řadič SH1106 má paměť organizovanou jako **8 vodorovných pruhů (stránek) po 8 pixelech výšky × 128 sloupců** (`8 × 128 B = 1024 B`). Jeden bajt představuje 8 pixelů pod sebou v jednom sloupci (LSB nahoře).
-3. **Dirty-page dávkování (`_flush_dirty_pages()`):**
-   - Z 1-bitového obrázku se vyčtou surová řádková data (`img.tobytes()`).
-   - Každá z 8 stránek (128 B řádků) se porovná s předchozím snímkem (`_last_pages`). Pokud se stránka nezměnila, úplně se přeskočí (ušetří bitovou transpozici i I2C přenos).
-   - Změněné stránky se převedou přes předpočítanou tabulku (`_ROW_MASK_LUT`, 8× rychlejší než čistý Python bit-shifting) do sloupcového formátu SH1106 a odešlou se v jednom `smbus2.i2c_msg` (`bus.i2c_rdwr(*msgs)`) volání (max 16 zpráv, výrazně pod jaderným limitem `42`).
-4. **Adaptivní frekvence smyčky (`_target_frame_interval()`):**
-   - V režimu `quality` běží animace a plynulý scroll na `~30 Hz` (`LOOP_SLEEP_SEC = 0.033 s`), v režimu `performance` na `20 Hz` (`0.050 s` s 1px krokem scrollu).
-   - Pokud se zrovna nic nehýbe (statický text bez scrollu, pauza neprobíhá, žádné překryvy), interval klesne na `4–5 Hz` (`0.200–0.250 s`), čímž výrazně klesá zátěž CPU.
-5. **Asynchronní HTTP polling & náhled:** `poll_api()` (`0.2 s` interval, `timeout=1.2 s`) běží v samostatném vlákně, aby vykreslovací smyčka nikdy nečekala na síť. Pro WebGUI se výsledný snímek max 1× za `0.4 s` zvětší `3×` metodou `NEAREST` a atomicky uloží do `/run/cdpcore-oled/preview.png`.
-6. **I2C Fast Mode (`400 kHz`):** přepínač `OLED_I2C_FAST_MODE=1` v `.env` / WebGUI vygeneruje přes `dtc` Device Tree overlay `/boot/overlay-user/i2c<port>-fastmode.dtbo` s `target-path` zjištěným ze `/sys/bus/i2c/devices/i2c-<port>/of_node` (funguje i na DietPi/Armbian/Orange Pi, kde se číslování sběrnic liší od DT aliasů).
+### Vykreslování a I2C přenos
+1. **Zdrojový 1-bitový snímek (Pillow):** každý snímek vzniká v `Image.new("1", (128, 64), 0)` s cache pro statické i rolující texty (`_TEXT_BMP_CACHE`, `_SCROLL_CACHE`).
+2. **SH1106 stránky:** paměť řadiče má **8 vodorovných stránek po 8 px výšky × 128 sloupců** (`1024 B`).
+3. **Dirty-page dávkování (`_flush_dirty_pages()`):** porovnává stránky s `_last_pages`, přeskakuje nezměněné pruhy, měněné transponuje přes `_ROW_MASK_LUT` a odesílá v jednom `smbus2.i2c_msg` (`bus.i2c_rdwr(*msgs)`).
+4. **Adaptivní FPS (`_target_frame_interval()`):** `~30 Hz` v režimu `quality` (`20 Hz` v `performance`) při animacích, scrollu, VU metru a prvním boot věnování; `4–5 Hz` při statickém obrazu.
+5. **Asynchronní API polling:** `poll_api()` (`0.2 s` interval, `timeout=1.2 s`) běží ve vlastním vlákně, aby I2C smyčka nečekala na HTTP odpověď.
+6. **I2C Fast Mode (`400 kHz`):** `OLED_I2C_FAST_MODE=1` vygeneruje přes `dtc` Device Tree overlay `/boot/overlay-user/i2c<port>-fastmode.dtbo`.
 
 ### Priorita obrazovek a překryvů
-1. **Shutdown (`SIGTERM` / `SIGINT` / `error == "powering_off"`):** 3fázová CRT animace ze zaobleného rámečku `(8, 9, 120, 55)` s textem `Vypínám...`, následně `device.clear()` + `device.hide()`.
-2. **Standby (`manual_display_off`):** vypnutý panel ovládaný tlačítkem `power` na IR ovladači.
-3. **Dočasné překryvy (pokud není `connecting`/`api_timeout`/`error`):**
-   - **Hlasitost (`3.0 s`):** ikona reproduktoru + `HLASITOST` + `%` + lišta; při `muted` velký přeškrtnutý reproduktor + `ZTLUMENO`.
-   - **Přeskočení skladby (`0.6 s`):** plynule klouzající ikona `▶▶|` / `|◀◀` s popiskem `DALŠÍ SKLADBA` / `PŘEDCHOZÍ`.
-4. **Hlavní stavy:**
-   - `connecting` (`< 20 s` bez odpovědi API): animovaná ikona signálu + `Připojování...`.
-   - `api_timeout` (`>= 20 s` bez odpovědi API): `CHYBA SPOJENÍ` / `Backend nedostupný` + adresa.
-   - `error`: varovný trojúhelník + `CHYBA MECHANIKY` + až 42 znaků hlášky ve 2 řádcích.
-   - `drive_disconnected`: přeškrtnutá ikona optické mechaniky + `Mechanika odpojena` (pokud `/dev/sr0` neexistuje nebo vrátí `ENOENT`/`ENODEV`/`ENXIO`).
-   - `non_audio`: `NEPODPOROVÁNO` / `DVD / Datový disk` (detekováno přes `/dev/sr0` `ioctl`).
-   - `inserting`: animované CD zajíždějící do štěrbiny mechaniky + `Vkládám...` při zavření dvířek (`tray_open` → `empty`, `DISC_INSERT_ANIM_SEC = 3.0 s`).
-   - `loading`: rotující silueta CD (`9 rad/s`) + `Načítám...` (pro `not_ready`, `audio` před načtením TOC, `LOADING_STATES` i boolean `loading: true` z `/status`; při přechodu z aktivního disku do `idle` po `Eject` je `loading` potlačen ochranným oknem až do detekce `tray_open`, aby při vysouvání neproblikl).
-   - `tray_open`: ikona vysunutí (`▲`) + `OTEVŘENÁ MECHANIKA`.
-   - `truly_empty`: spořič s ikonou prázdného CD + `Žádné CD` měnící pozici každých `20 s`.
-   - `paused`: celoobrazovková animovaná ikona pauzy + `POZASTAVENO`.
-   - **Uvítací karta (`OLED_DISC_WELCOME_SEC`, výchozí `4.5 s`):** při vložení nového CD zobrazí obal alba, název alba, interpreta, počet skladeb a spodní odpočtový pruh.
-   - `playing` / `stopped` / `loaded`: vlevo `38×38 px` obal alba (nebo točící se CD při `playing`), vpravo stavová ikona (při `muted` nebo `volume == 0` trvalá ikona přeškrtnutého reproduktoru), číslo stopy, uplynulý nebo zbývající čas (`OLED_TIME_MODE`, příp. `PŘIPR.`), oříznutý rolující název skladby a interpreta (příp. varování `C2`), celková délka a spodní progress bar (při `buffering: true` animovaný).
+1. **Shutdown (`SIGTERM` / `SIGINT` / `poweroff`):** 3fázová CRT animace s textem `Vypínám...`, poté `device.clear()` + `device.hide()`.
+2. **Standby (`manual_display_off`):** vypnutý panel ovládaný tlačítkem `power`.
+3. **Testovací vzor (`display_test_until`):** střídající se obrazce pro ověření pixelů a geometrie `128×64`.
+4. **Uvítací věnování prvního bootu (`first_boot_greeting_until`):** pokud je `OLED_FIRST_BOOT_MESSAGE` neprázdné a neexistuje `.not_first_boot`, zobrazí se rámeček s pixel-art srdíčkem (`draw_pixel_heart()`), automaticky zalomeným textem (`|` pro nový řádek) a spodní odpočtovou lištou, a marker `.not_first_boot` se vytvoří.
+5. **Dočasné překryvy** (mimo `connecting` / `error` / `powering_off`):
+   - **Hlasitost (`3.0 s`)** — v `normal` lišta + `%`, v `big` velký reproduktor s 0–3 vlnami / přeškrtnutý reproduktor.
+   - **Přeskočení skladby (`0.6 s`)** — klouzající ikona `▶▶|` / `|◀◀`.
+   - **Opakování (`2.0 s`)** — ikona opakování + ikona CD (`repeat_disc`) nebo noty (`repeat_track`) a režim (`VŠE` / `1×` / `VYPNUTO`).
+6. **Hlavní stavy:**
+   - `connecting` — před prvním připojením (`_has_connected_once == False`) zobrazuje stejný rámeček `(8, 9, 120, 55)` jako boot splash s textem **`Nabíhám`** (animované tečky) a podtitulkem podle aktuální fáze (`Čekám na mechaniku` / `Získávám IP adresu` / `Spouštím přehrávač`). Po prvním připojení nebo v demo režimu ukazuje `Připojování...` / `SPOJOVÁNÍ`.
+   - `api_timeout` (`>= 20 s` bez API), `error`, `drive_disconnected`, `non_audio`, `inserting` (`3.0 s`), `loading`, `tray_open`, `truly_empty` (spořič každých `20 s`), `paused`.
+   - **Uvítací karta CD (`OLED_DISC_WELCOME_SEC`)** při vložení nového disku.
+   - **Přehrávání** v jednom ze tří režimů (`OLED_DISPLAY_MODE`):
+     - **`normal`:** `38×38 px` obal alba, ikona stavu/mute, stopa, čas (`elapsed`/`remaining`), rolující název a interpret (příp. varování `C2`), indikátor opakování (CD/nota + `∞`/`1×`), celková délka a seek bar.
+     - **`big`:** velký snadno čitelný název a interpret vpravo, ikona/obal vlevo, kompaktní ikona mute/opakování pod obalem.
+     - **`vu` (retro Hi-Fi VU metr):** dva analogové budíky `L` / `R` (`draw_analog_vu_dial()`) s obloukovou stupnicí `-52°` až `+52°`, peak-hold značkou, plynulou balistikou ručičky a rolujícím názvem skladby nahoře.
 
-### Ochrana proti vypálení a jas
-- **Vertikální posun (`Y_OFF = 4`) + Pixel Orbiting:** posun o `0–2 px` vodorovně a `0–1 px` svisle každých `45 s` (`ORBIT_STEPS`).
-- **Plynulý fade kontrastu (`_step_contrast()`):** neblokující rampa jasu (~`0.3 s`) bez zasekávání smyčky.
-- **Plánovač nočního režimu (`OLED_NIGHT_SCHEDULE_ENABLED`):** v nastaveném časovém okně (`OLED_NIGHT_START` → `OLED_NIGHT_END`, včetně přechodu přes půlnoc) omezí aktivní kontrast na `min(OLED_CONTRAST, OLED_NIGHT_CONTRAST)`.
-- **Noční / provozní útlum (`OLED_PLAYBACK_DIM_SEC`, výchozí `15 s`):** při přehrávání bez IR aktivity nebo změny skladby ztlumí jas na `~55 %` provozní hodnoty (`0` = vypnuto).
-- **Nečinné stavy (`INACTIVE_STATES`):** po `30 s` ztlumení na kontrast `15`, po `OLED_IDLE_SLEEP_SEC` (výchozí `300 s`, `0` = vypnuto) vypnutí displeje (`device.hide()`); probudí se při změně stavu nebo libovolném IR signálu.
-- **Adaptivní FPS & optimalizace CPU (`OLED_RENDER_MODE`):** `quality` (30 Hz pro animace a scroll) nebo `performance` (20 Hz s 1px krokem scrollu, 4 Hz statika), bitmap cache pro scrollující i statické texty (`_SCROLL_CACHE`, `_TEXT_BMP_CACHE`), LUT transpozice stránek (`_ROW_MASK_LUT`) a trvalý API poller.
+### Retro VU metr (`MpvVuReader`)
+- Na Linuxu čte živé stereo úrovně zvuku z `mpv` IPC Unix socketu (`/var/cache/cd-player/mpv.sock`, konfigurovatelné přes `MPV_IPC_SOCKET`) na vlákně na pozadí (~25 Hz).
+- Při vstupu do režimu `vu` během přehrávání dynamicky připojí filtr `@vu:lavfi=[astats=metadata=1:reset=1:length=0.05:measure_perchannel=RMS_level+Peak_level:measure_overall=none]`.
+- Hodnoty dBFS převádí na amplitudovou (lineární napěťovou) křivku (`10 ** (dB / 20) / 0.52`), aby běžná moderní CD (RMS `-15` až `-8 dBFS`) dynamicky pohybovala ručičkou bez přibití na 100 %.
+- Při opuštění režimu `vu`, pauze nebo ukončení démonu filtr čistě odebere (`af remove @vu`) — mimo režim `vu` má nulovou režii.
+- V simulátoru na PC a v demo obrazovce `vu` používá plynulou syntetickou stereo animaci.
 
-### Obaly alb a disková cache (`cover_cache/`)
-1. Nejprve hledá `cover_cache/<disc_id>.png` (příp. `meta_<sha1>.png`).
-2. Jinak na pozadí zkouší postupně: CDPcore `/cover` → veřejné **iTunes Search API** (shoda názvu alba s normalizací diakritiky přes NFKD) → **Discogs API** (pokud je nastaven `DISCOGS_TOKEN`).
-3. Obrázek se ořízne na `36×36 px`, jednolité/černé obaly (`stddev < 18.0`) a prázdné výsledky (`lit_ratio < 5 %` nebo `> 95 %`) se zahodí ve prospěch ikony CD; ostatní se převedou ostrým 1-bit prahem (`Image.Dither.NONE`) a uloží do `cover_cache/`.
-4. **LRU limit (`MAX_CACHED_COVERS = 200`):** při každém uložení se nadbytečné nejstarší soubory automaticky smažou.
+### Ochrana proti vypálení a obaly (`cover_cache/`)
+- **Burn-in ochrana:** vertikální offset `Y_OFF = 4`, pixel orbiting každých `45 s`, plynulý fade kontrastu, plánovač nočního režimu, útlum při přehrávání (`OLED_PLAYBACK_DIM_SEC`) a auto-sleep (`OLED_IDLE_SLEEP_SEC`).
+- **Obaly alb:** postupně zkouší `cover_cache/<disc_id>.png` → CDPcore `/cover` → iTunes Search API → Discogs API (`DISCOGS_TOKEN`). Obrázky převádí na `36×36 px` 1-bit PNG (LRU limit `MAX_CACHED_COVERS = 200`).
+- **Index názvů (`cover_cache/index.json`):** ukládá mapování `filename -> {artist, album}`, které využívá Galerie uložených obalů ve WebGUI.
 
 ---
 
 ## 4. IR přijímač (`ir_control.py`)
 
-- Čte `/dev/input/event*` v **čistém Pythonu** (`buffering=0`, `struct.unpack`) bez nutnosti C kompilátoru nebo `evdev` balíčku.
-- Při startu automaticky povolí všechny jaderné IR dekodéry v `/sys/class/rc/rc*/protocols` (ekvivalent `ir-keytable -p all`).
-- Podporuje jak pojmenované klávesy (`KEY_PLAYPAUSE`, `KEY_VOLUMEUP`, …), tak surové `MSC_SCAN` kódy (`0x...`) z libovolného ovladače.
-- Každou sekundu hlídá `mtime` souboru `ir_keymap.json` a případné změny z WebGUI okamžitě načte.
-- Debouncing: `0.25 s` pro transportní tlačítka, `0.08 s` pro opakovatelné akce (`volume_up`, `volume_down`, `seek_fwd`, `seek_back`).
+- Čte `/dev/input/event*` v čistém Pythonu (`struct.unpack`) bez nutnosti C kompilátoru nebo balíčku `evdev`.
+- Automaticky povoluje jaderné IR dekodéry v `/sys/class/rc/rc*/protocols`.
+- Podporuje jak pojmenované klávesy (`KEY_*`), tak surové `MSC_SCAN` kódy (`0x...`) a hlídá změny `ir_keymap.json` přes `mtime`.
+- Debouncing: `0.25 s` pro transportní akce, `0.08 s` pro opakovatelné akce (`volume_up`, `volume_down`, `seek_fwd`, `seek_back`).
+- Podporuje akce `repeat_disc` / `repeat_track`, `toggle_time`, `toggle_display_mode`, `power` (standby displeje) i `shutdown` (bezpečné vypnutí systému).
 
 ---
 
-## 5. WebGUI a HTTP API (`web_ui.py`)
+## 5. Simulátor na PC (`simulator.py`)
 
-Podrobný průvodce fungováním všech 6 záložek, komunikací se službami i přehledem endpointů najdete v samostatném dokumentu [WEBGUI.md](WEBGUI.md).
-
-| Metoda & Cesta | Popis |
-| :--- | :--- |
-| `GET /` | 6záložkové WebGUI (*Přehled*, *Nastavení*, *Funkce*, *Diagnostika*, *IR ovladač*, *Aktualizace*) se světlým/tmavým režimem dle systému. |
-| `GET /api/status` | Živý stav z `/run/cdpcore-oled/status.json` + statistiky `cover_cache/`. |
-| `GET /api/diagnostics` | Stav systemd služeb, git verze, teplota SoC, frekvence I2C sběrnice, stav `/dev/sr0` a detekovaná RC/IR zařízení. |
-| `GET /api/diagnostics/report` | Stažení kompletního textového diagnostického reportu (stav, maskovaný `.env`, posledních 200 řádků logů služeb). |
-| `POST /api/display/test` | Spuštění 4s testovací/demo obrazovky na OLED displeji přes UDP IPC (`display_test`). |
-| `GET /api/git/branches` | Seznam dostupných git větví pro výběr aktualizace ve WebGUI. |
-| `GET /api/service/logs` | Posledních 10–200 řádků z `journalctl` pro vybranou povolenou službu (`MANAGED_SERVICES`). |
-| `POST /api/service/control` | Ovládání (`start` / `stop` / `restart`) vybrané povolené služby (`MANAGED_SERVICES`). |
-| `GET /api/preview.png` | Aktuální `384×192` náhled OLED displeje (`image/png`, `Cache-Control: no-store`). |
-| `GET /api/config` | Aktuální `.env`, seznam `/dev/input/event*` zařízení, `ir_keymap.json` a podporované akce. |
-| `POST /api/config` | Uložení `.env`, případná úprava `OLED_I2C_FAST_MODE` a odeslání `reload_config` přes UDP. |
-| `GET /api/backup` | Export `.env` konfigurace a `ir_keymap.json` jako JSON příloha (`cdpcore-oled-backup.json`). |
-| `POST /api/backup` | Obnova `.env` a `ir_keymap.json` z JSON zálohy + odeslání live reload signálů démonům. |
-| `GET /api/ir/last` | Poslední zachycený IR signál z `/run/cdpcore-oled/ir_last.json`. |
-| `POST /api/ir/keymap` | Uložení `ir_keymap.json`. |
-| `POST /api/cache/clear` | Vymazání `cover_cache/*.png` + odeslání `reload_cover`. |
-| `POST /api/cache/upload` | Převod nahraného obrázku (`image_base64` nebo `image_url`) na `36×36` 1-bit PNG pro aktuální CD + `reload_cover`. |
-| `POST /api/cache/delete_current` | Smazání nacachovaného obalu jen pro aktuálně vložené CD + `reload_cover`. |
-| `POST /api/service/restart` | Restart všech 3 služeb (`cdpcore-oled`, `cdpcore-oled-ir`, `cdpcore-oled-web`). |
-| `POST /api/system/update` | Spuštění `/opt/cdpcore-oled/update.sh <branch>` na pozadí (výchozí `main`). |
+- Spouští bez hardwaru lokální mock `cdpcore` backend na `:8000` (s možností přepojení na reálný vzdálený server přes `CDPCORE_API_URL`, včetně proxy API volání a virtuálního IR), živý náhled OLED s simulací jasu/útlumu/standby a plné `web_ui.py` na `:8090`.
+- Démon `cdpcore-oled.py` při nastavení `OLED_SIMULATE=1` používá `_DummyOledDevice` místo `luma.oled` / I2C a neaktivuje `MpvVuReader`.
+- `cdpcore-oled-update` při nasazování release balíčků na Orange Pi soubory simulátoru přeskakuje.
 
 ---
 
-## 6. CI (`.github/workflows/ci.yml`)
+## 6. WebGUI a HTTP API (`web_ui.py`)
 
-- GitHub Actions workflow `.github/workflows/ci.yml` spouští při každém `push` a `pull_request` na `main` kontrolu syntaxe (`python -m py_compile`) pro `cdpcore-oled.py`, `cdpcore-oled-boot.py`, `ir_control.py` a `web_ui.py`.
+Kompletní popis všech 6 záložek i všech HTTP API endpointů (včetně galerie obalů, prvního bootu, vypnutí systému a bezpečného updateru) najdete v [WEBGUI.md](WEBGUI.md).
+
+---
+
+## 7. CI (`.github/workflows/ci.yml`)
+
+GitHub Actions workflow při každém `push` a `pull_request` na `main` kontroluje syntaxi (`python -m py_compile`) hlavních Python skriptů projektu.
