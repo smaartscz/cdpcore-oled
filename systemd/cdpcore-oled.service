@@ -1,6 +1,6 @@
 [Unit]
 Description=CDPcore OLED Display Daemon (SH1106)
-After=cdpcore-oled-boot.service network.target
+After=cdpcore-oled-boot.service
 Wants=cdpcore-oled-boot.service
 
 [Service]
