@@ -10,6 +10,7 @@ import math
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -1269,6 +1270,8 @@ class OledDaemon:
         self.last_api_poll = 0.0
         self.api_ok = False
         self._has_connected_once = False
+        self._boot_status_text = "Spouštím systém"
+        self._last_boot_status_poll = 0.0
         self.connecting_since: float | None = None
         self.status_data: dict[str, Any] = {}
         self._api_polling = False
@@ -2168,6 +2171,51 @@ class OledDaemon:
 
         return (self._vu_level_l, self._vu_level_r, self._vu_peak_l, self._vu_peak_r)
 
+    def _get_boot_status_text(self, now: float) -> str:
+        """Return a short Czech subtitle describing what startup is waiting for."""
+        if (now - self._last_boot_status_poll) < 0.5:
+            return self._boot_status_text
+        self._last_boot_status_poll = now
+        if self.simulate or os.name != "posix":
+            self._boot_status_text = "Spouštím přehrávač"
+            return self._boot_status_text
+
+        if not os.path.exists(self.cd_device):
+            self._boot_status_text = "Čekám na mechaniku"
+            return self._boot_status_text
+
+        has_carrier = False
+        for iface in ("eth1", "eth0"):
+            carrier_path = Path(f"/sys/class/net/{iface}/carrier")
+            try:
+                if carrier_path.read_text(encoding="utf-8").strip() == "1":
+                    has_carrier = True
+                    break
+            except OSError:
+                continue
+        if has_carrier:
+            has_ipv4 = False
+            try:
+                out = subprocess.run(
+                    ["hostname", "-I"],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.4,
+                    check=False,
+                )
+                for tok in out.stdout.split():
+                    if "." in tok and not tok.startswith("127."):
+                        has_ipv4 = True
+                        break
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if not has_ipv4:
+                self._boot_status_text = "Získávám IP adresu"
+                return self._boot_status_text
+
+        self._boot_status_text = "Spouštím přehrávač"
+        return self._boot_status_text
+
     def _draw_frame(self, draw: ImageDraw.ImageDraw, now: float, mode: str) -> None:
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
@@ -2331,14 +2379,12 @@ class OledDaemon:
                 draw.rounded_rectangle((8, 9, 120, 55), radius=6, outline="white", fill="black")
                 full_text = "Nabíhám..."
                 dots = "." * (1 + int(now * 2) % 3)
-                bbox = draw.textbbox((0, 0), full_text, font=self.font_16_bold)
+                bbox = draw.textbbox((0, 0), full_text, font=self.font_14_bold)
                 tw = bbox[2] - bbox[0]
-                th = bbox[3] - bbox[1]
                 cx = (8 + 120) // 2
-                cy = (9 + 55) // 2
                 tx = cx - tw // 2 - bbox[0]
-                ty = cy - th // 2 - bbox[1]
-                draw.text((tx, ty), f"Nabíhám{dots}", font=self.font_16_bold, fill="white")
+                draw.text((tx, 17), f"Nabíhám{dots}", font=self.font_14_bold, fill="white")
+                draw_centered_text(draw, self._get_boot_status_text(now), 37, self.font_10, cx)
                 return
             cx = WIDTH // 2 + ox
             if is_big:
