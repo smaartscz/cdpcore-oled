@@ -72,6 +72,11 @@ DISC_WELCOME_SEC = 4.5
 DISC_INSERT_ANIM_SEC = 3.0
 FIRST_BOOT_MARKER_NAME = ".not_first_boot"
 DEFAULT_FIRST_BOOT_DURATION_SEC = 8.0
+DEFAULT_MPV_IPC_SOCKET = "/var/cache/cd-player/mpv.sock"
+VU_AF_SPEC = (
+    "@vu:lavfi=[astats=metadata=1:reset=1:length=0.05:"
+    "measure_perchannel=RMS_level+Peak_level:measure_overall=none]"
+)
 
 # Linux CD-ROM ioctl constants (<linux/cdrom.h>)
 CDROM_DRIVE_STATUS = 0x5326
@@ -933,6 +938,247 @@ class _DummyOledDevice:
         pass
 
 
+def _dbfs_to_unit(raw: Any) -> float:
+    """Map dBFS reading onto an analog VU linear-amplitude curve ([0.0, 1.0]).
+
+    Uses linear voltage/amplitude scaling calibrated so typical CD RMS levels
+    (-15 to -8 dBFS) swing expressively across ~34%-77% of the dial and
+    -6 dBFS RMS reaches ~96% instead of pinning against the stop.
+    """
+    if raw is None:
+        return 0.0
+    text = str(raw).strip().lower()
+    if not text or text in ("-inf", "inf", "nan"):
+        return 0.0
+    try:
+        db = float(text)
+    except ValueError:
+        return 0.0
+    if not math.isfinite(db) or db <= -48.0:
+        return 0.0
+    amp = 10.0 ** (db / 20.0)
+    return max(0.0, min(1.0, amp / 0.52))
+
+
+class MpvVuReader:
+    """Reads live stereo RMS/peak levels from mpv IPC using a dynamic lavfi astats filter."""
+
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+        self._lock = threading.Lock()
+        self._enabled = False
+        self._stop = False
+        self._levels: tuple[float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0)
+        self._req_id = 0
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None or not hasattr(socket, "AF_UNIX"):
+            return
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, name="mpv-vu-reader", daemon=True)
+        self._thread.start()
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._enabled = bool(enabled)
+            if not self._enabled:
+                self._levels = (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    def get_levels(self) -> tuple[float, float, float, float, float]:
+        with self._lock:
+            return self._levels
+
+    def close(self) -> None:
+        with self._lock:
+            self._enabled = False
+            self._stop = True
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def _send_cmd(
+        self,
+        sock: socket.socket,
+        buf: list[bytes],
+        command: list[Any],
+    ) -> dict[str, Any] | None:
+        self._req_id += 1
+        rid = self._req_id
+        payload = (json.dumps({"command": command, "request_id": rid}) + "\n").encode("utf-8")
+        sock.sendall(payload)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            joined = buf[0]
+            nl = joined.find(b"\n")
+            if nl >= 0:
+                line = joined[:nl]
+                buf[0] = joined[nl + 1:]
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("request_id") == rid:
+                    return msg
+                continue
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("mpv IPC EOF")
+            buf[0] = joined + chunk
+        return None
+
+    def _disconnect(self, sock: socket.socket | None, buf: list[bytes], attached: bool) -> None:
+        if sock is None:
+            return
+        if attached:
+            try:
+                self._send_cmd(sock, buf, ["af", "remove", "@vu"])
+            except OSError:
+                pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _loop(self) -> None:
+        sock: socket.socket | None = None
+        buf: list[bytes] = [b""]
+        attached = False
+        while True:
+            with self._lock:
+                enabled = self._enabled
+                stop = self._stop
+            if stop:
+                break
+            if not enabled:
+                if sock is not None:
+                    self._disconnect(sock, buf, attached)
+                    sock = None
+                    buf[0] = b""
+                    attached = False
+                time.sleep(0.25)
+                continue
+
+            if sock is None:
+                if not os.path.exists(self.socket_path):
+                    time.sleep(0.5)
+                    continue
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(0.8)
+                    s.connect(self.socket_path)
+                    sock = s
+                    buf[0] = b""
+                    attached = False
+                    resp = self._send_cmd(sock, buf, ["af", "add", VU_AF_SPEC])
+                    if resp and resp.get("error") == "success":
+                        attached = True
+                    else:
+                        # Retry clean remove+add once in case a stale @vu remained
+                        self._send_cmd(sock, buf, ["af", "remove", "@vu"])
+                        resp2 = self._send_cmd(sock, buf, ["af", "add", VU_AF_SPEC])
+                        if resp2 and resp2.get("error") == "success":
+                            attached = True
+                except OSError:
+                    self._disconnect(sock, buf, False)
+                    sock = None
+                    buf[0] = b""
+                    attached = False
+                    time.sleep(0.5)
+                    continue
+
+            try:
+                resp = self._send_cmd(sock, buf, ["get_property", "af-metadata/vu"])
+                data = resp.get("data") if isinstance(resp, dict) else None
+                if isinstance(data, dict):
+                    rms_l = _dbfs_to_unit(data.get("lavfi.astats.1.RMS_level"))
+                    rms_r = _dbfs_to_unit(
+                        data.get("lavfi.astats.2.RMS_level", data.get("lavfi.astats.1.RMS_level"))
+                    )
+                    pk_l = _dbfs_to_unit(data.get("lavfi.astats.1.Peak_level"))
+                    pk_r = _dbfs_to_unit(
+                        data.get("lavfi.astats.2.Peak_level", data.get("lavfi.astats.1.Peak_level"))
+                    )
+                    with self._lock:
+                        if self._enabled:
+                            self._levels = (rms_l, rms_r, pk_l, pk_r, time.monotonic())
+            except OSError:
+                self._disconnect(sock, buf, False)
+                sock = None
+                buf[0] = b""
+                attached = False
+                time.sleep(0.5)
+                continue
+
+            time.sleep(0.04)
+
+        self._disconnect(sock, buf, attached)
+
+
+def draw_analog_vu_dial(
+    draw: ImageDraw.ImageDraw,
+    x0: int,
+    y0: int,
+    w: int,
+    h: int,
+    level: float,
+    peak: float,
+    label: str,
+    font: ImageFont.ImageFont,
+) -> None:
+    """Draw a retro Hi-Fi analog VU dial with scale ticks, needle, and peak marker."""
+    level = max(0.0, min(1.0, level))
+    peak = max(0.0, min(1.0, peak))
+    draw.rounded_rectangle((x0, y0, x0 + w - 1, y0 + h - 1), radius=3, outline="white", fill="black")
+
+    cx = x0 + w // 2
+    pivot_y = y0 + h - 5
+    scale_r = h - 11
+    start_deg = -52.0
+    end_deg = 52.0
+    span_deg = end_deg - start_deg
+
+    # Dotted arc and 7 tick marks along the scale
+    steps = 20
+    prev_pt: tuple[int, int] | None = None
+    for i in range(steps + 1):
+        ang = math.radians(start_deg + span_deg * (i / steps))
+        px = int(round(cx + scale_r * math.sin(ang)))
+        py = int(round(pivot_y - scale_r * math.cos(ang)))
+        if prev_pt is not None and i % 2 == 0:
+            draw.line((prev_pt[0], prev_pt[1], px, py), fill="white")
+        prev_pt = (px, py)
+
+    for i in range(7):
+        frac = i / 6.0
+        ang = math.radians(start_deg + span_deg * frac)
+        is_hot = frac >= 0.75
+        inner_r = scale_r - (5 if (i % 2 == 0 or is_hot) else 3)
+        outer_r = scale_r + (2 if is_hot else 1)
+        ix = int(round(cx + inner_r * math.sin(ang)))
+        iy = int(round(pivot_y - inner_r * math.cos(ang)))
+        ox_t = int(round(cx + outer_r * math.sin(ang)))
+        oy_t = int(round(pivot_y - outer_r * math.cos(ang)))
+        draw.line((ix, iy, ox_t, oy_t), fill="white", width=2 if is_hot else 1)
+
+    draw_centered_text(draw, label, y0 + h - 18, font, cx)
+
+    if peak > 0.03:
+        p_ang = math.radians(start_deg + span_deg * peak)
+        pk_x = int(round(cx + (scale_r - 2) * math.sin(p_ang)))
+        pk_y = int(round(pivot_y - (scale_r - 2) * math.cos(p_ang)))
+        draw.rectangle((pk_x - 1, pk_y - 1, pk_x + 1, pk_y + 1), fill="white")
+
+    n_ang = math.radians(start_deg + span_deg * level)
+    needle_r = scale_r - 1
+    tip_x = int(round(cx + needle_r * math.sin(n_ang)))
+    tip_y = int(round(pivot_y - needle_r * math.cos(n_ang)))
+    draw.line((cx, pivot_y, tip_x, tip_y), fill="white", width=1)
+    draw.pieslice((cx - 3, pivot_y - 3, cx + 3, pivot_y + 3), start=180, end=360, fill="white")
+
+
 class OledDaemon:
     """Manages state polling, burn-in protection, and OLED rendering."""
 
@@ -976,7 +1222,8 @@ class OledDaemon:
         raw_render_mode = os.environ.get("OLED_RENDER_MODE", "quality").strip().lower()
         self.render_mode = "performance" if raw_render_mode == "performance" else "quality"
         raw_display_mode = os.environ.get("OLED_DISPLAY_MODE", "normal").strip().lower()
-        self.display_mode = "big" if raw_display_mode == "big" else "normal"
+        self.display_mode = raw_display_mode if raw_display_mode in ("big", "vu") else "normal"
+        self.mpv_socket_path = os.environ.get("MPV_IPC_SOCKET", DEFAULT_MPV_IPC_SOCKET).strip() or DEFAULT_MPV_IPC_SOCKET
         self.night_schedule_enabled = os.environ.get("OLED_NIGHT_SCHEDULE_ENABLED", "0") in ("1", "true", "yes")
         self.night_start = os.environ.get("OLED_NIGHT_START", "22:00").strip()
         self.night_end = os.environ.get("OLED_NIGHT_END", "07:00").strip()
@@ -1079,6 +1326,16 @@ class OledDaemon:
         self.first_boot_greeting_start = 0.0
         self.first_boot_greeting_until = 0.0
         self._first_boot_preview_active = False
+        self.vu_reader = MpvVuReader(self.mpv_socket_path)
+        if not self.simulate:
+            self.vu_reader.start()
+        self._vu_level_l = 0.0
+        self._vu_level_r = 0.0
+        self._vu_peak_l = 0.0
+        self._vu_peak_r = 0.0
+        self._vu_peak_hold_l = 0.0
+        self._vu_peak_hold_r = 0.0
+        self._vu_last_step = time.monotonic()
         self._last_preview_write = 0.0
         self._preview_pending = False
         self._last_status_write = 0.0
@@ -1142,6 +1399,10 @@ class OledDaemon:
                     self.first_boot_greeting_start = now_ts
                     self.first_boot_greeting_until = now_ts + dur
                     self._first_boot_preview_active = True
+                elif screen == "vu":
+                    self.display_test_until = 0.0
+                    self.demo_screen_mode = "vu"
+                    self.demo_screen_until = now_ts + dur
                 elif screen == "welcome":
                     self.display_test_until = 0.0
                     self.demo_screen_mode = "playing"
@@ -1286,7 +1547,7 @@ class OledDaemon:
             self.render_mode = "performance" if raw_render_mode == "performance" else "quality"
         if "OLED_DISPLAY_MODE" in cfg:
             raw_display_mode = str(cfg["OLED_DISPLAY_MODE"]).strip().lower()
-            self.display_mode = "big" if raw_display_mode == "big" else "normal"
+            self.display_mode = raw_display_mode if raw_display_mode in ("big", "vu") else "normal"
         if "OLED_NIGHT_SCHEDULE_ENABLED" in cfg:
             self.night_schedule_enabled = str(cfg["OLED_NIGHT_SCHEDULE_ENABLED"]).strip().lower() in ("1", "true", "yes")
             self._night_window_cache_until = 0.0
@@ -1849,6 +2110,62 @@ class OledDaemon:
             bus.i2c_rdwr(*msgs)
         return any_dirty
 
+    def _step_vu_levels(
+        self,
+        now: float,
+        active_audio: bool,
+        demo_active: bool,
+    ) -> tuple[float, float, float, float]:
+        """Advance smoothed analog VU needle and peak-hold states."""
+        want_live = (
+            not self.simulate
+            and not demo_active
+            and active_audio
+            and self.display_mode == "vu"
+        )
+        self.vu_reader.set_enabled(want_live)
+        dt = max(0.005, min(0.2, now - self._vu_last_step))
+        self._vu_last_step = now
+
+        if active_audio:
+            is_muted = bool(self.last_muted) or (self.last_volume == 0)
+            if is_muted and not demo_active:
+                target_l = 0.0
+                target_r = 0.0
+            else:
+                rms_l, rms_r, pk_l, pk_r, ts = self.vu_reader.get_levels()
+                if want_live and (now - ts) < 0.6:
+                    # Drive analog VU needle directly from RMS so brickwalled CD peaks don't pin the dial
+                    target_l = rms_l
+                    target_r = rms_r
+                else:
+                    # Synthetic lively stereo pattern for simulator or WebUI demo preview
+                    beat = 0.5 + 0.5 * math.sin(now * 6.3)
+                    target_l = max(0.15, min(0.92, 0.42 + 0.30 * math.sin(now * 3.1) + 0.22 * math.sin(now * 9.7) * beat))
+                    target_r = max(0.15, min(0.92, 0.40 + 0.30 * math.sin(now * 3.1 + 1.1) + 0.22 * math.sin(now * 8.9 + 0.6) * beat))
+        else:
+            target_l = 0.0
+            target_r = 0.0
+
+        attack = min(1.0, dt * 18.0)
+        decay = min(1.0, dt * 5.5)
+        self._vu_level_l += (target_l - self._vu_level_l) * (attack if target_l > self._vu_level_l else decay)
+        self._vu_level_r += (target_r - self._vu_level_r) * (attack if target_r > self._vu_level_r else decay)
+
+        if self._vu_level_l >= self._vu_peak_l:
+            self._vu_peak_l = self._vu_level_l
+            self._vu_peak_hold_l = now + 0.6
+        elif now >= self._vu_peak_hold_l:
+            self._vu_peak_l = max(self._vu_level_l, self._vu_peak_l - dt * 0.9)
+
+        if self._vu_level_r >= self._vu_peak_r:
+            self._vu_peak_r = self._vu_level_r
+            self._vu_peak_hold_r = now + 0.6
+        elif now >= self._vu_peak_hold_r:
+            self._vu_peak_r = max(self._vu_level_r, self._vu_peak_r - dt * 0.9)
+
+        return (self._vu_level_l, self._vu_level_r, self._vu_peak_l, self._vu_peak_r)
+
     def _draw_frame(self, draw: ImageDraw.ImageDraw, now: float, mode: str) -> None:
         ox, oy = self.current_orbit(now, mode)
         y0 = Y_OFF + oy
@@ -1923,6 +2240,8 @@ class OledDaemon:
             return
 
         is_big = self.display_mode == "big"
+        if mode != "vu" and (self.display_mode != "vu" or mode != "playing"):
+            self.vu_reader.set_enabled(False)
 
         if now < self.volume_overlay_until and mode not in ("connecting", "error", "powering_off"):
             vol = self.last_volume if self.last_volume is not None else 0
@@ -2155,7 +2474,7 @@ class OledDaemon:
             draw.text((ex + 22, Y_OFF + ey + 1), "Žádné CD", font=self.font_15, fill="white")
             return
 
-        # Active player screen (playing, paused, stopped, loaded)
+        # Active player screen (playing, paused, stopped, loaded) or VU demo preview
         demo_active = now < self.demo_screen_until
         track = self.status_data.get("track") or self.status_data.get("track_number") or (1 if demo_active else 0)
         total = self.status_data.get("tracks_total") or self.status_data.get("total_tracks") or (11 if demo_active else 0)
@@ -2173,7 +2492,7 @@ class OledDaemon:
             if cached_pngs:
                 disc_id = cached_pngs[0].stem
         welcome_key = (disc_id, album, artist, int(total or 0))
-        if (disc_id or album) and welcome_key != self._last_welcome_disc:
+        if mode != "vu" and (disc_id or album) and welcome_key != self._last_welcome_disc:
             self._last_welcome_disc = welcome_key
             if self.disc_welcome_sec > 0:
                 self.disc_welcome_start = now
@@ -2199,6 +2518,45 @@ class OledDaemon:
             draw.rectangle((cx - 10 - pulse, y0 + 11 + bob, cx - 4 - pulse, y0 + 27 + bob), fill="white")
             draw.rectangle((cx + 4 + pulse, y0 + 11 + bob, cx + 10 + pulse, y0 + 27 + bob), fill="white")
             draw_centered_text(draw, "POZASTAVENO", y0 + 35, self.font_11_bold, cx)
+            return
+
+        if mode == "vu" or (
+            self.display_mode == "vu"
+            and mode in ACTIVE_PLAYER_STATES
+            and mode != "paused"
+            and now >= self.disc_welcome_until
+        ):
+            scroll_key = (title, artist)
+            if scroll_key != self.last_scroll_key:
+                self.last_scroll_key = scroll_key
+                self.scroll_start = now
+            scroll_elapsed = now - self.scroll_start
+            is_muted = bool(self.last_muted) or (self.last_volume == 0)
+            if is_muted:
+                icon_w = draw_speaker_icon(draw, ox + 1, y0, True)
+            else:
+                icon_w = draw_state_icon(draw, "playing" if mode == "vu" else mode, ox + 1, y0 + 1)
+            header_text = f"{title} — {artist}" if (title and artist and artist != title) else (title or artist or "VU METR")
+            hx = ox + icon_w + 4
+            title_speed = 20.0 if self.render_mode == "performance" else TITLE_SCROLL_SPEED
+            self._has_active_scroll = draw_scrolling_text(
+                draw,
+                header_text,
+                hx,
+                y0,
+                max(16, WIDTH - hx - 1),
+                self.font_10,
+                scroll_elapsed,
+                title_speed,
+            ) or self._has_active_scroll
+            draw.line((ox + 1, y0 + 12, WIDTH - 2, y0 + 12), fill="white")
+            lvl_l, lvl_r, pk_l, pk_r = self._step_vu_levels(
+                now,
+                active_audio=(mode in ("playing", "vu")),
+                demo_active=(mode == "vu" or demo_active),
+            )
+            draw_analog_vu_dial(draw, 1 + ox, y0 + 14, 61, 41, lvl_l, pk_l, "L", self.font_10)
+            draw_analog_vu_dial(draw, 65 + ox, y0 + 14, 61, 41, lvl_r, pk_r, "R", self.font_10)
             return
 
         cover_key = (disc_id, artist, album, total)
@@ -2440,6 +2798,8 @@ class OledDaemon:
             or now < self.repeat_overlay_until
             or now < self.display_test_until
             or now < self.first_boot_greeting_until
+            or mode == "vu"
+            or (self.display_mode == "vu" and mode == "playing")
             or mode in ("inserting", "paused")
             or (not self.is_asleep and int(round(self._current_contrast)) != self._target_contrast)
         ):
@@ -2494,6 +2854,7 @@ class OledDaemon:
             if sleep_for > 0:
                 time.sleep(sleep_for)
 
+        self.vu_reader.close()
         if self._ipc_sock is not None:
             try:
                 self._ipc_sock.close()

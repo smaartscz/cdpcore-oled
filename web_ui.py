@@ -76,6 +76,7 @@ MANAGED_SERVICES = (
 DEMO_SCREENS = (
     ("pattern", "Testovací vzor (128×64)"),
     ("playing", "Přehrávání"),
+    ("vu", "VU metr (retro Hi-Fi)"),
     ("first_boot", "Uvítací věnování (první boot)"),
     ("welcome", "Uvítací karta CD"),
     ("paused", "Pauza"),
@@ -815,6 +816,7 @@ HTML_PAGE = r"""<!doctype html>
               <select id="OLED_DISPLAY_MODE" name="OLED_DISPLAY_MODE">
                 <option value="normal">Standardní (všechny detaily)</option>
                 <option value="big">BIG MODE (velký text z dálky)</option>
+                <option value="vu">VU METR (retro Hi-Fi budíky)</option>
               </select>
             </div>
           </div>
