@@ -1,135 +1,65 @@
 # cdpcore-oled
 
-Obsluha 128×64 I2C OLED displeje (řadič **SH1106**) pro CD přehrávač **CDPcore**.
-Projekt je rozdělený do tří samostatných `systemd` služeb (plus jednorázový boot splash):
-- **`cdpcore-oled.service` (`cdpcore-oled.py`)** – vykreslování na SH1106 I2C displej, 1-bitové obaly alb s lokální cache, animace a ochrana proti vypálení.
-- **`cdpcore-oled-ir.service` (`ir_control.py`)** – samostatný přijímač IR ovladače přes Linux `evdev`.
-- **`cdpcore-oled-web.service` (`web_ui.py`)** – WebGUI nastavení, živý náhled displeje a učení IR ovladače na portu `8090`.
-- **`cdpcore-oled-boot.service` (`cdpcore-oled-boot.py`)** – bootovací splash screen.
+Displejová nadstavba pro CD přehrávač **CDPcore** využívající **128×64 I2C OLED displej (SH1106)**, IR dálkové ovládání a webové rozhraní pro nastavení.
 
-Služby spolu komunikují přes RAM adresář `/run/cdpcore-oled/` a lokální UDP IPC (`127.0.0.1:8091`, modul `runtime_ipc.py`). Podrobný technický popis architektury a vykreslování najdete v [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), detailní popis WebGUI v [docs/WEBGUI.md](docs/WEBGUI.md).
+## Co umí
 
----
-
-## 1. Zapojení displeje (I2C)
-
-| Pin OLED | Raspberry Pi (GPIO / fyzický pin) | Poznámka |
-| :--- | :--- | :--- |
-| **VCC** | `3.3V` (Pin 1) | Napájení 3.3 V |
-| **GND** | `GND` (Pin 6) | Zem |
-| **SDA** | `GPIO 2 / SDA1` (Pin 3) | Data I2C |
-| **SCL** | `GPIO 3 / SCL1` (Pin 5) | Hodiny I2C |
-
-> **Tip:** Na Raspberry Pi povolte I2C přes `sudo raspi-config` (*Interface Options → I2C*). Na Orange Pi / Armbian / DietPi povolte I2C v `armbian-config` / `dietpi-config` a upravte `OLED_I2C_PORT` podle `i2cdetect`.
-
-Ověření připojeného displeje:
-```bash
-sudo i2cdetect -y 1
-```
-Výchozí adresa displeje bývá `0x3C` (případně `0x3D`).
+- **3 režimy zobrazení OLED:** *Standardní* (všechny detaily), *BIG MODE* (velký text čitelný z dálky) a *VU METR* (retro Hi-Fi ručičkové budíky `L`/`R` podle živého zvuku z `mpv`).
+- **Obaly alb a galerie:** automatické stahování obalů, ostrá 1-bitová konverze, lokální cache (`max 200`, LRU) a galerie ve WebUI s popisky `INTERPRET` / `ALBUM`.
+- **Boot splash & osobní věnování:** při startu zobrazí **Vítejte** → **Nabíhám...** s živým stavem čekání, plus volitelné jednorázové věnování při úplném prvním bootu (`.not_first_boot`).
+- **IR ovládání & Repeat:** ovládání přehrávání, hlasitosti, opakování CD i skladby, přepínání režimu displeje, standby i bezpečné vypnutí systému (`poweroff`).
+- **WebGUI (`:8090`):** živý náhled displeje, učení IR tlačítek, diagnostika, tester 18 obrazovek, záloha konfigurace a odkaz na přehrávač (`:8000`).
+- **Bezpečný updater:** aktualizace z **GitHub Releases** i **libovolné větve** se snapshotem a automatickým rollbackem.
+- **PC simulátor:** plné testování bez hardwaru na Windows i Linuxu.
 
 ---
 
-## 2. Instalace
+## Rychlý start
 
-### Rychlá instalace jedním příkazem
+### Instalace jedním příkazem
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/smaartscz/cdpcore-oled/main/install.sh | sudo bash
 ```
 
 ### Manuální instalace
+
 ```bash
 git clone https://github.com/smaartscz/cdpcore-oled.git /opt/cdpcore-oled
 cd /opt/cdpcore-oled
 sudo bash install.sh
 ```
 
-Instalační skript nainstaluje systémové závislosti (`fonts-dejavu-core`, `python3-venv`, `i2c-tools`, vývojové hlavičky pro Pillow), vytvoří virtuální prostředí v `/opt/cdpcore-oled/venv` a zaregistruje služby `cdpcore-oled-boot.service`, `cdpcore-oled.service`, `cdpcore-oled-ir.service` a `cdpcore-oled-web.service`.
+Po instalaci otevřete v prohlížeči:
+- **OLED WebGUI (nastavení):** `http://<IP-zařízení>:8090`
+- **CDPcore přehrávač:** `http://<IP-zařízení>:8000`
 
 ---
 
-## 3. WebGUI nastavení (`:8090`)
+## Rozcestník dokumentace
 
-Služba `cdpcore-oled-web.service` spouští WebGUI na portu `8090` (`http://<IP-zarizeni>:8090`) rozdělené do šesti záložek (podrobně popsáno v [docs/WEBGUI.md](docs/WEBGUI.md)):
-- **Přehled:** živý 3× zvětšený `128×64` náhled OLED displeje, aktuální stav přehrávače (včetně upozornění na odpojenou mechaniku), velikost `cover_cache/` (max 200 obalů, LRU), nahrání vlastního obalu ze souboru nebo URL / smazání obalu aktuálního CD, vymazání cache a restart služeb.
-- **Nastavení:** základní systémová a hardwarová `.env` konfigurace (I2C sběrnice/adresa, jas displeje, `400 kHz` I2C Fast Mode, API URL, mechanika, port WebGUI, výběr IR zařízení).
-- **Funkce:** volitelné QoL funkce (útlum při přehrávání, auto-sleep při nečinnosti, délka uvítací karty CD, režim zobrazení času, režim vykreslování `Quality` / `Performance`, plánovač nočního režimu, `DISCOGS_TOKEN`) a **Záloha & obnova konfigurace** (`.env` + `ir_keymap.json` jako JSON).
-- **Diagnostika:** stav systemd služeb s akcemi **Start / Stop / Restart / Logy**, **Tester displeje** (výběr ze 14 obrazovek včetně testovacího vzoru na 4 s), **Stáhnout report** (`.txt` se stavem a logy), aktivní git verze, teplota SoC, rychlost I2C sběrnice, stav CD mechaniky a detekované IR vstupy.
-- **IR ovladač:** živé zachytávání stisknutých tlačítek a správa mapování (`ir_keymap.json`).
-- **Aktualizace:** výběr větve z GitHubu a spuštění aktualizace aplikace jedním kliknutím.
+Dokumentace je rozdělená do krátkých tematických průvodců:
 
----
-
-## 4. Konfigurace (`.env`)
-
-Konfigurační soubor se nachází v `/opt/cdpcore-oled/.env`:
-
-```ini
-OLED_I2C_PORT=1
-OLED_I2C_ADDRESS=0x3C
-OLED_I2C_FAST_MODE=0
-OLED_CONTRAST=70
-OLED_PLAYBACK_DIM_SEC=15
-OLED_IDLE_SLEEP_SEC=300
-OLED_DISC_WELCOME_SEC=4.5
-OLED_TIME_MODE=elapsed
-OLED_RENDER_MODE=quality
-OLED_NIGHT_SCHEDULE_ENABLED=0
-OLED_NIGHT_START=22:00
-OLED_NIGHT_END=07:00
-OLED_NIGHT_CONTRAST=15
-OLED_WEB_PORT=8090
-OLED_IPC_PORT=8091
-CDPCORE_API_URL=http://127.0.0.1:8000/status
-CD_DEVICE=/dev/sr0
-DISCOGS_TOKEN=
-IR_ENABLED=1
-IR_DEVICE=
-```
-
-- **`OLED_I2C_FAST_MODE=1`**: zapne `400 kHz` I2C Fast Mode (pro Armbian / DietPi / Orange Pi vyžaduje `sudo apt install device-tree-compiler` a následný `sudo reboot`).
-- **`OLED_PLAYBACK_DIM_SEC`**: po kolika sekundách přehrávání jas klesne na ~55 % (`0` = vypnuto).
-- **`OLED_IDLE_SLEEP_SEC`**: po kolika sekundách nečinnosti se displej uspí (`0` = vypnuto, výchozí `300`).
-- **`OLED_DISC_WELCOME_SEC`**: jak dlouho zobrazit uvítací kartu po vložení CD (`0` = vypnuto, výchozí `4.5`).
-- **`OLED_TIME_MODE`**: `elapsed` (uplynulý čas `02:10`) nebo `remaining` (zbývající čas `-03:13`), přepínatelný i IR akcí `toggle_time`.
-- **`OLED_RENDER_MODE`**: `quality` (30 Hz pro animace a scroll) nebo `performance` (20 Hz s 1px krokem scrollu pro nižší CPU).
-- **`OLED_NIGHT_SCHEDULE_ENABLED` / `OLED_NIGHT_START` / `OLED_NIGHT_END` / `OLED_NIGHT_CONTRAST`**: časové okno (včetně přechodu přes půlnoc) pro automatické snížení jasu.
-- **`DISCOGS_TOKEN`**: volitelný token z [discogs.com/settings/developers](https://www.discogs.com/settings/developers) jako záložní zdroj obalů alb.
-- **`IR_DEVICE`**: cesta např. `/dev/input/event1` (prázdné = automatická detekce `sunxi-ir` / `gpio_ir_recv`). Tlačítko `power` přepíná standby displeje.
-
-Po ruční úpravě `.env` restartujte služby:
-```bash
-sudo systemctl restart cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service
-```
+| Dokument | Co v něm najdete |
+| :--- | :--- |
+| **[docs/HARDWARE.md](docs/HARDWARE.md)** | Zapojení OLED displeje (I2C), IR přijímače (TSOP4838 / 3,3 V), I2C Fast Mode a optické mechaniky. |
+| **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** | Kompletní přehled `.env` voleb, režimů zobrazení, prvního boot věnování, všech 18 IR akcí a zálohování. |
+| **[docs/WEBGUI.md](docs/WEBGUI.md)** | Uživatelský průvodce všemi 6 záložkami WebGUI (`:8090`), galerií obalů, testerem displeje a updaterem. |
+| **[docs/SIMULATOR.md](docs/SIMULATOR.md)** | Jak spustit a používat simulátor na PC bez Orange Pi nebo displeje (mock i vzdálený backend). |
+| **[docs/API.md](docs/API.md)** | Referenční přehled všech HTTP API endpointů `web_ui.py` (`:8090`). |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Technická architektura 5 `systemd` služeb, IPC diagram, vykreslování SH1106, VU metr (`mpv`) a CI. |
 
 ---
 
-## 5. Aktualizace
-
-Pro stažení nové verze z GitHubu (případně konkrétní větve) a restart služby spusťte:
-```bash
-sudo /opt/cdpcore-oled/update.sh
-# nebo pro konkrétní větev:
-sudo /opt/cdpcore-oled/update.sh main
-```
-
----
-
-## 6. Správa služeb a logy
+## Nejčastější příkazy
 
 ```bash
-# Stav všech služeb
+# Stav služeb
 sudo systemctl status cdpcore-oled.service cdpcore-oled-ir.service cdpcore-oled-web.service
 
-# Živé logy jednotlivých služeb
+# Živé logy
 sudo journalctl -u cdpcore-oled.service -f
-sudo journalctl -u cdpcore-oled-ir.service -f
-sudo journalctl -u cdpcore-oled-web.service -f
 
-# Testovací spuštění bootovací obrazovky
-sudo /opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/cdpcore-oled-boot.py
-
-# Výpis vstupních IR zařízení a test IR kódů
-/opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/ir_control.py --list
-sudo /opt/cdpcore-oled/venv/bin/python /opt/cdpcore-oled/ir_control.py --test
+# Aktualizace z terminálu (doporučená je přes WebGUI → Aktualizace)
+sudo /opt/cdpcore-oled/update.sh
 ```
